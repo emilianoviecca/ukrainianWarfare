@@ -4,6 +4,7 @@ config_version=5
 config/name="Ukrainian Warfare"
 run/main_scene="res://main.tscn"
 config/features=PackedStringArray("4.4", "GL Compatibility")
+config/description="Sparatutto in terza persona: villaggio nel bosco, NATO contro Russia."
 config/icon="res://icon.png"
 
 [display]
@@ -17,6 +18,10 @@ window/size/mode=0
 [input_devices]
 pointing/emulate_touch_from_mouse=false
 pointing/emulate_mouse_from_touch=true
+
+[navigation]
+
+3d/merge_rasterizer_cell_scale=0.001
 
 [physics]
 common/physics_ticks_per_second=60
