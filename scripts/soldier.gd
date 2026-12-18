@@ -32,7 +32,7 @@ func base_setup(m, fac: String) -> void:
 		var cs := CollisionShape3D.new(); var c := CapsuleShape3D.new()
 		match i:
 			STAND: c.radius = 0.34; c.height = 1.8; cs.position.y = 0.9
-			CROUCH: c.radius = 0.34; c.height = 1.25; cs.position.y = 0.625
+			CROUCH: c.radius = 0.34; c.height = 1.45; cs.position.y = 0.725
 			PRONE: c.radius = 0.27; c.height = 1.75; cs.position.y = 0.28; cs.rotation.x = PI / 2
 		cs.shape = c; cs.disabled = i != STAND; add_child(cs); shapes.append(cs)
 	model = Humanoid.new(); add_child(model); model.setup(fac)
@@ -67,29 +67,29 @@ func _fits(s: int) -> bool:
 
 func _orient_prone() -> void:
 	shapes[PRONE].rotation = Vector3(PI / 2, yaw, 0)
-	shapes[PRONE].position = Vector3(0, 0.28, 0)
+	shapes[PRONE].position = Vector3(0, 0.28, 0) + Basis(Vector3.UP, yaw) * Vector3(0, 0, 0.12)
 
 # Centro della testa nella postura attuale: serve per i colpi alla testa.
 func head_pos() -> Vector3:
 	match stance:
-		CROUCH: return global_position + Vector3(0, 1.13, 0) + fwd() * 0.08
-		PRONE: return global_position + Vector3(0, 0.34, 0) + fwd() * 0.72
-	return global_position + Vector3(0, 1.6, 0)
+		CROUCH: return global_position + Vector3(0, 1.3, 0) + fwd() * 0.06
+		PRONE: return global_position + Vector3(0, 0.27, 0) + fwd() * 0.66
+	return global_position + Vector3(0, 1.73, 0)
 
 func body_pos() -> Vector3:
 	match stance:
-		CROUCH: return global_position + Vector3(0, 0.75, 0)
-		PRONE: return global_position + Vector3(0, 0.25, 0)
-	return global_position + Vector3(0, 1.15, 0)
+		CROUCH: return global_position + Vector3(0, 0.85, 0)
+		PRONE: return global_position + Vector3(0, 0.2, 0) + fwd() * 0.1
+	return global_position + Vector3(0, 1.25, 0)
 
 func eye_pos() -> Vector3:
 	match stance:
-		CROUCH: return global_position + Vector3(0, 1.1, 0)
-		PRONE: return global_position + Vector3(0, 0.38, 0) + fwd() * 0.6
-	return global_position + Vector3(0, 1.58, 0)
+		CROUCH: return global_position + Vector3(0, 1.32, 0)
+		PRONE: return global_position + Vector3(0, 0.32, 0) + fwd() * 0.62
+	return global_position + Vector3(0, 1.74, 0)
 
 func is_head_hit(p: Vector3) -> bool:
-	return p.distance_to(head_pos()) < 0.27
+	return p.distance_to(head_pos()) < 0.2
 
 # Danno già deciso da chi spara; restituisce il danno effettivo alla vita.
 func absorb(dmg: float, head: bool) -> float:

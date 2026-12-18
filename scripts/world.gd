@@ -4,26 +4,26 @@ extends Node3D
 const Geo := preload("res://scripts/geo.gd")
 const Mats := preload("res://scripts/mats.gd")
 const Door := preload("res://scripts/door.gd")
-const HALF := 130.0
-const EDGE := 124.0 # oltre questo limite non si va
+const HALF := 150.0
+const EDGE := 144.0 # oltre questo limite non si va
 const WATER_Y := -0.72
 const STEP := 1.625
-const FH := 3.0 # altezza di un piano
+const FH := 3.2 # altezza di un piano
 const T := 0.24 # spessore dei muri
 const CANALS := [
-	[Vector2(70, -140), Vector2(63, -85), Vector2(58, -35), Vector2(64, 15), Vector2(61, 70), Vector2(74, 140)],
-	[Vector2(-140, 80), Vector2(-85, 73), Vector2(-25, 81), Vector2(25, 76), Vector2(61, 70)],
+	[Vector2(88, -165), Vector2(80, -100), Vector2(74, -40), Vector2(80, 15), Vector2(77, 75), Vector2(92, 165)],
+	[Vector2(-165, 98), Vector2(-100, 90), Vector2(-30, 100), Vector2(30, 94), Vector2(77, 75)],
 ]
 const ROADS := [
-	[Vector2(-140, -8), Vector2(-70, -5), Vector2(0, 0), Vector2(62, 3), Vector2(140, 8)],
-	[Vector2(-9, -140), Vector2(-6, -60), Vector2(0, 0), Vector2(-4, 60), Vector2(-3, 140)],
+	[Vector2(-165, -9), Vector2(-90, -6), Vector2(0, 0), Vector2(80, 3), Vector2(165, 8)],
+	[Vector2(-10, -165), Vector2(-7, -75), Vector2(0, 0), Vector2(-5, 75), Vector2(-3, 165)],
 ]
 # x, z, rotazione (il fronte guarda la strada), larghezza, profondità, piani
 const HOUSES := [
-	[-52, -15, 0.0, 9, 8, 1], [-36, -16, 0.0, 8, 7, 2], [-20, -15, 0.0, 7, 7, 1], [18, -14, 0.0, 9, 8, 2], [36, -15, 0.0, 8, 7, 1],
-	[-48, 14, PI, 8, 8, 2], [-30, 14, PI, 9, 7, 1], [20, 15, PI, 8, 8, 1], [40, 15, PI, 10, 8, 2],
-	[-16, -38, PI / 2, 8, 7, 1], [12, -38, -PI / 2, 8, 8, 2], [-17, 36, PI / 2, 9, 8, 2], [12, 38, -PI / 2, 8, 7, 1],
-	[-31, -41, 0.0, 10, 9, 2], [34, -38, 0.0, 9, 8, 1], [34, 38, PI, 9, 8, 1], [-52, 36, PI / 2, 8, 7, 1],
+	[-67.6, -19.5, 0.0, 12.6, 10.8, 1], [-46.8, -20.8, 0.0, 11.2, 9.5, 2], [-26.0, -19.5, 0.0, 9.8, 9.5, 1], [23.4, -18.2, 0.0, 12.6, 10.8, 2], [46.8, -19.5, 0.0, 11.2, 9.5, 1],
+	[-62.4, 18.2, PI, 11.2, 10.8, 2], [-39.0, 18.2, PI, 12.6, 9.5, 1], [26.0, 19.5, PI, 11.2, 10.8, 1], [52.0, 19.5, PI, 14.0, 10.8, 2],
+	[-20.8, -49.4, PI / 2, 11.2, 9.5, 1], [15.6, -49.4, -PI / 2, 11.2, 10.8, 2], [-22.1, 46.8, PI / 2, 12.6, 10.8, 2], [15.6, 49.4, -PI / 2, 11.2, 9.5, 1],
+	[-40.3, -53.3, 0.0, 14.0, 12.2, 2], [44.2, -49.4, 0.0, 12.6, 10.8, 1], [44.2, 49.4, PI, 12.6, 10.8, 1], [-67.6, 46.8, PI / 2, 11.2, 9.5, 1],
 ]
 const TINTS := [Color(0.96, 0.93, 0.86), Color(0.93, 0.84, 0.64), Color(0.97, 0.90, 0.72), Color(0.92, 0.80, 0.76), Color(0.82, 0.86, 0.88), Color(0.95, 0.95, 0.92), Color(0.86, 0.80, 0.70)]
 
@@ -34,7 +34,7 @@ var rng := RandomNumberGenerator.new()
 var nav_faces := PackedVector3Array()
 var heights := PackedFloat32Array(); var grid_n := 0
 var doors := []
-var houses := [] # {"c": Vector2, "poly": PackedVector2Array, "floors": int}
+var houses := [] # {"c": Vector2, "poly": PackedVector2Array, "floors": int, "in": punti interni da esplorare}
 var loot_spots := [] # Vector3
 var spawn_players := []
 var spawn_bots := []
@@ -61,7 +61,6 @@ func build() -> void:
 	_forest()
 	_grass()
 	var mi := MeshInstance3D.new(); mi.mesh = geo.build(Mats.get_mat); add_child(mi)
-	nav_faces.append_array(geo.all_faces())
 	geo = null
 	_spawns()
 
@@ -79,15 +78,28 @@ static func dist_lines(p: Vector2, lines: Array) -> float:
 	return best
 
 func canal_dist(p: Vector2) -> float: return dist_lines(p, CANALS)
+
+# Posizione della strada principale est-ovest a una certa x, e di quella nord-sud a una certa z.
+static func _road_z(x: float) -> float:
+	var r: Array = ROADS[0]
+	for i in r.size() - 1:
+		if x >= r[i].x and x <= r[i + 1].x: return lerpf(r[i].y, r[i + 1].y, (x - r[i].x) / (r[i + 1].x - r[i].x))
+	return 0.0
+
+static func _road_x(z: float) -> float:
+	var r: Array = ROADS[1]
+	for i in r.size() - 1:
+		if z >= r[i].y and z <= r[i + 1].y: return lerpf(r[i].x, r[i + 1].x, (z - r[i].y) / (r[i + 1].y - r[i].y))
+	return 0.0
 func road_dist(p: Vector2) -> float: return dist_lines(p, ROADS)
 
 func base_h(x: float, z: float) -> float:
 	var p := Vector2(x, z)
 	var h := 1.1 + noise.get_noise_2d(x, z) * 2.0
 	h = maxf(h, 0.12)
-	h = lerpf(0.3, h, smoothstep(50.0, 76.0, p.length()))
+	h = lerpf(0.3, h, smoothstep(66.0, 94.0, p.length()))
 	var edge := maxf(absf(x), absf(z))
-	h += smoothstep(112.0, 132.0, edge) * 4.0
+	h += smoothstep(132.0, 152.0, edge) * 4.0
 	var cd := canal_dist(p)
 	h = lerpf(0.25, h, smoothstep(6.0, 18.0, cd))
 	if cd < 5.6:
@@ -128,7 +140,7 @@ func _terrain() -> void:
 	# Le case hanno un'aia di terra battuta davanti alla porta.
 	for hd in HOUSES:
 		var c := Vector2(hd[0], hd[1]); var fwd := Vector2(sin(hd[2]), cos(hd[2]))
-		var yard: Vector2 = c + fwd * (hd[4] * 0.5 + 1.8)
+		var yard: Vector2 = c + fwd * (hd[4] * 0.5 + 2.2)
 		for iz in range(int((yard.y - 6 + HALF) / STEP), int((yard.y + 6 + HALF) / STEP) + 1):
 			for ix in range(int((yard.x - 6 + HALF) / STEP), int((yard.x + 6 + HALF) / STEP) + 1):
 				if ix < 0 or iz < 0 or ix >= grid_n or iz >= grid_n: continue
@@ -174,7 +186,8 @@ func solid(k: String, xf: Transform3D, size: Vector3, col := Color.WHITE, frame 
 	var cs := CollisionShape3D.new(); var b := BoxShape3D.new(); b.size = size; cs.shape = b
 	cs.transform = Transform3D(xf.basis.orthonormalized(), xf.origin); body.add_child(cs)
 	if visible_mesh: geo.box(k, xf, size, col, frame)
-	else: _nav_box(xf, size)
+	# La navigazione dei nemici usa solo ciò che ha una collisione, non i dettagli grafici.
+	_nav_box(xf, size)
 
 func _nav_box(xf: Transform3D, size: Vector3) -> void:
 	var tmp = Geo.new(); tmp.box("x", xf, size); nav_faces.append_array(tmp.all_faces())
@@ -243,24 +256,25 @@ func _house(hi: int, hd: Array) -> void:
 	var H := Transform3D(bs, Vector3(c.x, fy, c.y)) # riferimento della casa: pavimento a y=0, fronte verso +Z
 	var hw := w * 0.5; var hdp := d * 0.5
 	# Basamento in pietra: fa anche da pavimento del piano terra.
-	solid("stone", H * Transform3D(Basis(), Vector3(0, -0.6, 0)), Vector3(w + 0.12, 1.2 + (gmax - gmin), d + 0.12), Color(0.8, 0.78, 0.74), H)
+	var base_h := 0.9 + (gmax - gmin)
+	solid("stone", H * Transform3D(Basis(), Vector3(0, -base_h * 0.5, 0)), Vector3(w + 0.12, base_h, d + 0.12), Color(0.8, 0.78, 0.74), H)
 	deco("floor", H * Transform3D(Basis(), Vector3(0, 0.012, 0)), Vector3(w - 2 * T, 0.02, d - 2 * T), Color(0.95, 0.92, 0.88), H)
-	var door_x := -hw + 2.0
-	var back_x := hw - 1.8
+	var door_x := -hw + 2.6
+	var back_x := hw - 2.0
 	var stairs := floors > 1
-	var st_x0 := -hw + T; var st_w := 1.1
-	var st_z0 := -hdp + T + 0.25; var st_run := 4.4
+	var st_x0 := -hw + T; var st_w := 1.65
+	var st_z0 := -hdp + T + 1.4; var st_run := 4.7
 	var st_z1 := st_z0 + st_run
 	for f in floors:
 		var y0 := f * FH
 		var y1 := y0 + FH
 		var front := []; var back := []; var left := []; var right := []
-		var win := func(cx: float) -> Dictionary: return {"c": cx, "w": 1.1, "b": 0.9, "t": 2.15, "win": true}
+		var win := func(cx: float) -> Dictionary: return {"c": cx, "w": 1.25, "b": 0.95, "t": 2.3, "win": true}
 		if f == 0:
-			front.append({"c": door_x, "w": 1.1, "b": 0.0, "t": 2.15, "door": 1})
+			front.append({"c": door_x, "w": 1.3, "b": 0.0, "t": 2.25, "door": 1})
 			front.append(win.call(hw - 2.0))
 			if w >= 9: front.append(win.call(0.9))
-			back.append({"c": back_x, "w": 1.1, "b": 0.0, "t": 2.15, "door": -1})
+			back.append({"c": back_x, "w": 1.3, "b": 0.0, "t": 2.25, "door": -1})
 			back.append(win.call(-hw + 2.4))
 			if not stairs: left.append(win.call(0.0))
 			else: left.append(win.call(hdp - 1.0))
@@ -285,7 +299,12 @@ func _house(hi: int, hd: Array) -> void:
 			solid("wood", H * Transform3D(Basis(), Vector3(hx1 + 0.03, y1 + 0.5, (st_z0 + st_z1) * 0.5 - 0.3)), Vector3(0.06, 1.0, st_run - 0.6), Color(0.7, 0.6, 0.5), H)
 		else:
 			solid("plaster", H * Transform3D(Basis(), Vector3(0, sy, 0)), Vector3(w, 0.2, d), Color(0.9, 0.9, 0.88), H)
-	if stairs: _stairs(H, st_x0, st_w, st_z0, st_run)
+	if stairs:
+		_stairs(H, st_x0, st_w, st_z0, st_run)
+		# Parete sotto la scala sul lato aperto: si sale solo dal fondo, come in una casa vera.
+		var px := st_x0 + st_w + 0.07
+		var z_a := st_z0 + 0.35
+		solid("plaster", H * Transform3D(Basis(), Vector3(px, (FH - 0.2) * 0.5, (z_a + st_z1) * 0.5)), Vector3(0.12, FH - 0.2, st_z1 - z_a), tint, H)
 	_furniture(H, w, d, floors, stairs, st_x0 + st_w)
 	_roof(H, w, d, floors * FH, tint)
 	# Rampette davanti alle porte se il terreno è più basso del pavimento.
@@ -295,18 +314,21 @@ func _house(hi: int, hd: Array) -> void:
 		var dh := fy - ground_y(q.x, q.z)
 		if dh > 0.04:
 			var s := signf(dz)
-			solid("stone", H * Transform3D(Basis(Vector3.RIGHT, -atan2(dh, 1.3) * s), Vector3(px, -dh * 0.5 - 0.05, s * (hdp + 0.65))), Vector3(1.3, 0.12, sqrt(1.69 + dh * dh) + 0.05), Color(0.78, 0.76, 0.72), H)
+			solid("stone", H * Transform3D(Basis(Vector3.RIGHT, atan2(dh, 1.3) * s), Vector3(px, -dh * 0.5 - 0.035, s * (hdp + 0.5))), Vector3(2.4, 0.12, sqrt(1.69 + dh * dh) + 0.35), Color(0.78, 0.76, 0.72), H)
 	# Dati per minimappa, bot e oggetti.
 	var poly := PackedVector2Array()
 	for k in [Vector3(-hw, 0, -hdp), Vector3(hw, 0, -hdp), Vector3(hw, 0, hdp), Vector3(-hw, 0, hdp)]:
 		var q: Vector3 = H * k; poly.append(Vector2(q.x, q.z))
-	houses.append({"c": c, "poly": poly, "floors": floors, "h": fy})
+	var inside := [H * Vector3(-hw * 0.15, 0.1, hdp * 0.15)]
+	if floors > 1: inside.append(H * Vector3(hw * 0.1, FH + 0.1, hdp * 0.3))
+	houses.append({"c": c, "poly": poly, "floors": floors, "h": fy, "in": inside})
 	avoid.append([c, Vector2(w, d).length() * 0.5 + 2.5])
-	loot_spots.append(H * Vector3(hw * 0.45, 0.05, -hdp * 0.35))
-	loot_spots.append(H * Vector3(-hw * 0.1, 0.05, hdp * 0.3))
+	# Oggetti in punti liberi dall'arredo, raggiungibili anche dai nemici.
+	loot_spots.append(H * Vector3(-hw * 0.25, 0.05, hdp * 0.4))
+	loot_spots.append(H * Vector3(hw * 0.55, 0.05, -hdp * 0.15))
 	if floors > 1:
-		loot_spots.append(H * Vector3(hw * 0.25, FH + 0.05, hdp * 0.3))
-		loot_spots.append(H * Vector3(0.0, FH + 0.05, -hdp * 0.45))
+		loot_spots.append(H * Vector3(0.0, FH + 0.05, hdp * 0.35))
+		loot_spots.append(H * Vector3(hw * 0.3, FH + 0.05, -hdp * 0.1))
 	patrol_points.append(H * Vector3(door_x, 0.0, hdp + 2.5))
 	patrol_points.append(H * Vector3(0.6, 0.05, 0.2))
 
@@ -340,7 +362,7 @@ func _wall(H: Transform3D, tint: Color, axis: String, fixed: float, from: float,
 		for pc in pieces:
 			var m: float = (pc[0] + pc[1]) * 0.5; var ln: float = pc[1] - pc[0]
 			if ln < 0.05: continue
-			var pp := Vector3(m, 0.25, fixed) + outn * (T * 0.5 + 0.02)
+			var pp := (Vector3(m, 0.25, fixed) if axis == "x" else Vector3(fixed, 0.25, m)) + outn * (T * 0.5 + 0.02)
 			var ss := Vector3(ln, 0.5, 0.04) if axis == "x" else Vector3(0.04, 0.5, ln)
 			deco("stone", H * Transform3D(Basis(), pp), ss, Color(0.62, 0.6, 0.57), H)
 
@@ -394,7 +416,7 @@ func _door(H: Transform3D, axis: String, fixed: float, op: Dictionary, y0: float
 	doors.append(dn)
 
 func _stairs(H: Transform3D, x0: float, sw: float, z0: float, run: float) -> void:
-	var n := 15
+	var n := 17
 	var rise := FH / n; var tread := run / n
 	for i in n:
 		var zc := z0 + tread * (i + 0.5)
@@ -416,6 +438,14 @@ func _furniture(H: Transform3D, w: float, d: float, floors: int, stairs: bool, s
 		for lz in [-0.35, 0.35]:
 			deco("wood", H * Transform3D(Basis(), tp + Vector3(lx, 0.37, lz)), Vector3(0.07, 0.74, 0.07), wc.darkened(0.2), H)
 	_nav_box(H * Transform3D(Basis(), tp + Vector3(0, 0.4, 0)), Vector3(1.5, 0.8, 0.85))
+	for sx in [-1.0, 1.0]:
+		var cp := tp + Vector3(sx * 0.35, 0, sx * 0.75)
+		solid("wood", H * Transform3D(Basis(), cp + Vector3(0, 0.45, 0)), Vector3(0.45, 0.06, 0.45), wc.darkened(0.1), H)
+		deco("wood", H * Transform3D(Basis(), cp + Vector3(0, 0.7, sx * 0.2)), Vector3(0.45, 0.5, 0.05), wc.darkened(0.1), H)
+	# Stufa in mattoni nell'angolo posteriore destro e mensole sul muro di fondo.
+	solid("brick", H * Transform3D(Basis(), Vector3(hw - T - 0.45, 0.6, -hdp * 0.55)), Vector3(0.9, 1.2, 0.9), Color.WHITE, H)
+	deco("wood", H * Transform3D(Basis(), Vector3(-hw * 0.1, 1.55, -hdp + T + 0.13)), Vector3(1.6, 0.05, 0.25), wc, H)
+	deco("wood", H * Transform3D(Basis(), Vector3(-hw * 0.1, 1.95, -hdp + T + 0.13)), Vector3(1.6, 0.05, 0.25), wc, H)
 	# Credenza contro il muro destro, verso il fronte.
 	solid("wood", H * Transform3D(Basis(), Vector3(hw - T - 0.3, 0.95, hdp - 1.5)), Vector3(0.55, 1.9, 1.2), Color(0.6, 0.45, 0.33), H)
 	if floors > 1:
@@ -456,14 +486,14 @@ func _roof(H: Transform3D, w: float, d: float, ytop: float, tint: Color) -> void
 # ---------------- arredo del villaggio ----------------
 func _village_props() -> void:
 	# Pozzo in piazza.
-	var wp := Vector3(7.5, ground_y(7.5, 7.5), 7.5)
+	var wp := Vector3(9.5, ground_y(9.5, 9.5), 9.5)
 	geo.cyl("stone", Transform3D(Basis(), wp), 1.1, 1.1, 0.9, 12, Color(0.85, 0.83, 0.8))
 	_cyl_col(wp + Vector3(0, 0.45, 0), 1.1, 0.9)
 	for s in [-1.0, 1.0]:
 		deco("wood", Transform3D(Basis(), wp + Vector3(s * 0.95, 1.4, 0)), Vector3(0.12, 1.1, 0.12), Color(0.6, 0.5, 0.4))
 	deco("roof", Transform3D(Basis(Vector3.RIGHT, 0.5), wp + Vector3(0, 2.1, -0.4)), Vector3(2.4, 0.08, 1.1), Color.WHITE)
 	deco("roof", Transform3D(Basis(Vector3.RIGHT, -0.5), wp + Vector3(0, 2.1, 0.4)), Vector3(2.4, 0.08, 1.1), Color.WHITE)
-	avoid.append([Vector2(7.5, 7.5), 3.0])
+	avoid.append([Vector2(9.5, 9.5), 3.0])
 	# Recinti, cataste, balle di fieno e casse vicino alle case: ripari per lo scontro.
 	for i in HOUSES.size():
 		var hd: Array = HOUSES[i]
@@ -486,8 +516,11 @@ func _village_props() -> void:
 		loot_spots.append(pp + bs * Vector3(side * 1.6, 0, 0))
 		loot_spots[-1].y = ground_y(loot_spots[-1].x, loot_spots[-1].z) + 0.05
 	# Muretti in pietra lungo le strade del villaggio.
-	for seg in [[Vector2(-62, -4.6), Vector2(-44, -3.4)], [Vector2(26, 5.8), Vector2(46, 6.6)], [Vector2(-5.0, 24), Vector2(-5.4, 30)], [Vector2(5.0, -22), Vector2(5.5, -30)], [Vector2(-40, 5.2), Vector2(-60, 4.0)]]:
-		_stone_wall(seg[0], seg[1])
+	# A lato delle strade, fuori dal villaggio: ripari lungo le vie d'accesso.
+	for seg in [[-112.0, -96.0, -4.6], [-108.0, -94.0, 4.6], [96.0, 112.0, -4.6], [100.0, 116.0, 4.6]]:
+		_stone_wall(Vector2(seg[0], _road_z(seg[0]) + seg[2]), Vector2(seg[1], _road_z(seg[1]) + seg[2]))
+	for seg in [[-112.0, -96.0, 4.6], [96.0, 110.0, -4.6]]:
+		_stone_wall(Vector2(_road_x(seg[0]) + seg[2], seg[0]), Vector2(_road_x(seg[1]) + seg[2], seg[1]))
 
 func _cyl_col(center: Vector3, r: float, h: float) -> void:
 	var cs := CollisionShape3D.new(); var c := CylinderShape3D.new(); c.radius = r; c.height = h; cs.shape = c; cs.position = center; body.add_child(cs)
@@ -578,7 +611,7 @@ func _rocks() -> void:
 		var p := Vector2(rng.randf_range(-EDGE + 4, EDGE - 4), rng.randf_range(-EDGE + 4, EDGE - 4))
 		var cd := canal_dist(p)
 		var near_canal := cd > 6.5 and cd < 13.0
-		if p.length() < 58.0 and not near_canal: continue
+		if p.length() < 78.0 and not near_canal: continue
 		if road_dist(p) < 5.0 or cd < 6.5 or _blocked(p, 2.0): continue
 		var big := placed < 14
 		var s := rng.randf_range(1.3, 2.4) if big else rng.randf_range(0.5, 1.2)
@@ -669,12 +702,12 @@ func _forest() -> void:
 		for ix in n:
 			var p := Vector2(-EDGE + (ix + rng.randf_range(0.1, 0.9)) * cell, -EDGE + (iz + rng.randf_range(0.1, 0.9)) * cell)
 			var r := p.length()
-			var dens := smoothstep(54.0, 72.0, r) * 0.82
-			if r < 54.0: dens = 0.07 # qualche albero nei giardini
+			var dens := smoothstep(76.0, 92.0, r) * 0.82
+			if r < 76.0: dens = 0.06 # qualche albero nei giardini
 			if rng.randf() > dens: continue
 			if road_dist(p) < 4.5 or canal_dist(p) < 7.0 or _blocked(p, 1.0): continue
 			var kind := 0 if rng.randf() < 0.58 else 1
-			if r < 54.0: kind = 1
+			if r < 76.0: kind = 1
 			if rng.randf() < 0.14: kind = 2
 			var s := rng.randf_range(0.75, 1.3)
 			var y := ground_y(p.x, p.y) - 0.1
@@ -704,7 +737,7 @@ func _grass() -> void:
 	var mesh: ArrayMesh = g.build(Mats.get_mat)
 	var CH := 40.0
 	var chunks := {}
-	for i in 9000:
+	for i in 12000:
 		var p := Vector2(rng.randf_range(-EDGE, EDGE), rng.randf_range(-EDGE, EDGE))
 		if road_dist(p) < 3.2 or canal_dist(p) < 5.8 or p.length() < 10.0 or _blocked(p, 0.0): continue
 		var s := rng.randf_range(0.6, 1.25)
@@ -716,11 +749,11 @@ func _grass() -> void:
 
 # ---------------- punti di partenza ----------------
 func _spawns() -> void:
-	for p in [Vector2(-92, -3), Vector2(-90, -0.5)]:
+	for p in [Vector2(-82, -8.5), Vector2(-82, -4.0)]:
 		spawn_players.append(Vector3(p.x, ground_y(p.x, p.y) + 0.2, p.y))
-	for p in [Vector2(96, -58), Vector2(100, 38), Vector2(22, -102), Vector2(-28, 104), Vector2(-96, 64), Vector2(44, 100), Vector2(-74, -96), Vector2(108, -4), Vector2(30, -70), Vector2(-60, -70)]:
+	for p in [Vector2(118, -70), Vector2(122, 46), Vector2(28, -125), Vector2(-35, 128), Vector2(-118, 76), Vector2(54, 124), Vector2(-90, -118), Vector2(132, -5), Vector2(40, -104), Vector2(-74, -98)]:
 		spawn_bots.append(Vector3(p.x, ground_y(p.x, p.y) + 0.2, p.y))
-	for p in [Vector2(0, 0), Vector2(-80, 30), Vector2(-80, -40), Vector2(85, -30), Vector2(90, 60), Vector2(30, 95), Vector2(-40, 95), Vector2(-10, -90), Vector2(40, -90)]:
+	for p in [Vector2(0, 0), Vector2(-100, 36), Vector2(-100, -48), Vector2(104, -36), Vector2(110, 70), Vector2(36, 118), Vector2(-48, 118), Vector2(-12, -110), Vector2(48, -110)]:
 		patrol_points.append(Vector3(p.x, ground_y(p.x, p.y), p.y))
 	# Gli oggetti a terra stanno sempre sopra il terreno o sul pavimento.
 	for i in loot_spots.size():
@@ -732,7 +765,7 @@ func _spawns() -> void:
 func setup_navigation(save_path := "") -> void:
 	nav_region = NavigationRegion3D.new(); add_child(nav_region)
 	var map := get_world_3d().navigation_map
-	NavigationServer3D.map_set_cell_size(map, 0.25); NavigationServer3D.map_set_cell_height(map, 0.2)
+	NavigationServer3D.map_set_cell_size(map, 0.2); NavigationServer3D.map_set_cell_height(map, 0.2)
 	var mesh := _new_navmesh()
 	var src := NavigationMeshSourceGeometryData3D.new(); src.add_faces(nav_faces, Transform3D.IDENTITY)
 	if save_path != "":
@@ -744,8 +777,8 @@ func setup_navigation(save_path := "") -> void:
 
 func _new_navmesh() -> NavigationMesh:
 	var mesh := NavigationMesh.new()
-	mesh.cell_size = 0.25; mesh.cell_height = 0.2
-	mesh.agent_radius = 0.25; mesh.agent_height = 1.8; mesh.agent_max_climb = 0.4; mesh.agent_max_slope = 42.0
+	mesh.cell_size = 0.2; mesh.cell_height = 0.2
+	mesh.agent_radius = 0.4; mesh.agent_height = 1.8; mesh.agent_max_climb = 0.4; mesh.agent_max_slope = 42.0
 	mesh.region_min_size = 4.0
 	mesh.filter_baking_aabb = AABB(Vector3(-EDGE, -3, -EDGE), Vector3(EDGE * 2, 20, EDGE * 2))
 	return mesh

@@ -10,6 +10,8 @@ var last_seen := Vector3.ZERO; var alert_t := 0.0; var repath_t := 0.0
 var strafe := Vector3.ZERO; var strafe_t := 0.0
 var last_pos := Vector3.ZERO; var stuck_t := 0.0; var reload_t := 0.0
 var loot_goal := -1; var goal := Vector3.ZERO
+var visited := {}; var explore = null
+var unstuck_t := 0.0; var unstuck_dir := Vector3.ZERO
 var face_yaw := 0.0; var despawn_t := 25.0; var stance_t := 0.0
 var net_stance := 0; var net_weapon := ""
 
@@ -162,14 +164,25 @@ func _think(dt: float) -> void:
 	var empty := path_i >= path.size()
 	match state:
 		LOOT:
-			if loot_goal < 0 or not main.loot.has(loot_goal) or repath_t <= 0.0:
+			# Cerca con gli occhi: prende solo ciò che vede, altrimenti perlustra le case una a una.
+			if loot_goal >= 0 and not main.loot.has(loot_goal): loot_goal = -1
+			if loot_goal < 0:
 				loot_goal = main.loot_for_bot(self)
-				repath_t = 6.0
-				if loot_goal >= 0: _goto(main.loot[loot_goal].p, 0.3)
-				else: state = PATROL
-			elif main.loot.has(loot_goal) and global_position.distance_to(main.loot[loot_goal].p) < 1.4:
-				main.bot_pick(self, loot_goal); loot_goal = -1; path = PackedVector3Array()
-			elif empty: _goto(main.loot[loot_goal].p, 0.3)
+				if loot_goal >= 0: _goto(main.loot[loot_goal].p, 0.3); repath_t = 6.0
+			if loot_goal >= 0:
+				if global_position.distance_to(main.loot[loot_goal].p) < 1.4:
+					main.bot_pick(self, loot_goal); loot_goal = -1; path = PackedVector3Array()
+				elif empty or repath_t <= 0.0:
+					_goto(main.loot[loot_goal].p, 0.3); repath_t = 6.0
+			else:
+				if explore != null and global_position.distance_to(explore[1]) < 2.2:
+					visited[explore[0]] = true; explore = null
+				if explore == null:
+					explore = main.explore_point(self)
+					if explore == null: state = PATROL
+					else: _goto(explore[1], 1.0); repath_t = 8.0
+				elif empty or repath_t <= 0.0:
+					_goto(explore[1], 1.0); repath_t = 8.0
 		SEEK:
 			if empty or repath_t <= 0.0:
 				_goto(last_seen + Vector3(randf_range(-5, 5), 0, randf_range(-5, 5)), 1.0); repath_t = 3.0
@@ -196,9 +209,12 @@ func _move(dt: float) -> void:
 		_face(atan2(-to.x, -to.z), dt, 9.0)
 	elif path_i < path.size():
 		var tgt: Vector3 = path[path_i]
-		var to := tgt - global_position; to.y = 0
-		if to.length() < 0.7:
+		var to := tgt - global_position; var dy := tgt.y - global_position.y; to.y = 0
+		if to.length() < 0.7 and absf(dy) < 1.3:
 			path_i += 1
+		elif to.length() < 0.7:
+			# Il punto è sopra o sotto (scala): ricalcola il percorso da qui.
+			_goto(goal, 1.0)
 		else:
 			if state == PATROL: run *= 0.5
 			v = to.normalized() * run
@@ -206,6 +222,7 @@ func _move(dt: float) -> void:
 				var tt: Vector3 = target.global_position - global_position
 				_face(atan2(-tt.x, -tt.z), dt, 9.0)
 			else: _face(atan2(-v.x, -v.z), dt, 7.0)
+	if unstuck_t > 0.0: v = unstuck_dir
 	if main.world.in_water(global_position): v *= 0.5
 	velocity.x = v.x; velocity.z = v.z
 	if not is_on_floor(): velocity.y -= GRAVITY * dt
@@ -214,13 +231,17 @@ func _move(dt: float) -> void:
 	speed_now = Vector2(velocity.x, velocity.z).length()
 	yaw = face_yaw
 	_orient_prone()
-	if v.length() > 0.5:
+	if unstuck_t > 0.0:
+		unstuck_t -= dt
+		if unstuck_t <= 0.0 and goal != Vector3.ZERO: _goto(goal, 1.0)
+	elif v.length() > 0.5:
 		if global_position.distance_to(last_pos) < 0.02:
 			stuck_t += dt
-			if stuck_t > 1.0:
-				stuck_t = 0.0
-				if path_i < path.size() - 1: path_i += 1
-				else: path = PackedVector3Array(); path_i = 0
+			if stuck_t > 0.8:
+				# Bloccato contro uno spigolo: arretra un poco di lato e ricalcola il percorso.
+				stuck_t = 0.0; unstuck_t = 0.5
+				var side := Vector3(-v.z, 0, v.x).normalized() * (1.0 if randf() < 0.5 else -1.0)
+				unstuck_dir = (-v.normalized() * 0.6 + side).normalized() * 2.5
 				strafe = -strafe
 				if stance != STAND: set_stance(STAND)
 		else: stuck_t = 0.0

@@ -43,6 +43,7 @@ func _sim(dt: float) -> void:
 	if phase == 0:
 		if not main.world.nav_ready: return
 		phase = 1; main.difficulty = 2; main.start_single(); t = 0.0
+		main.player.hp = 100000.0 # il giocatore resiste: si osserva il comportamento dei nemici
 		data.start = []
 		for b in main.bots: data.start.append(b.global_position)
 		return
@@ -51,20 +52,20 @@ func _sim(dt: float) -> void:
 	pl.hud.move_vec = Vector2(0, -1) if pl.global_position.x < -10 else Vector2.ZERO
 	log_t -= dt
 	if log_t <= 0.0:
-		log_t = 5.0
+		log_t = 10.0
 		var s := "t=%d hp=%d arm=%d pos=%s |" % [int(t), int(pl.hp), int(pl.armor), _v(pl.global_position)]
 		for b in main.bots:
 			s += " [%s %s st%d %s %s g%d %s p%d/%d]" % [_v(b.global_position), ["LOOT", "PATROL", "ENGAGE", "SEEK"][b.state], b.stance, b.weapon(), "M" if b.dead else str(int(b.hp)), b.loot_goal, _v(main.loot[b.loot_goal].p) if main.loot.has(b.loot_goal) else "-", b.path_i, b.path.size()]
 		print(s)
-	if t > 70.0 or pl.dead:
+	if t > 90.0 or pl.dead:
 		var armed := 0; var moved := 0
 		for i in main.bots.size():
 			var b = main.bots[i]
 			if b.armed() or b.dead: armed += 1
 			if b.global_position.distance_to(data.start[i]) > 15.0: moved += 1
-		_ok("bot armati", armed >= 3, str(armed))
+		_ok("bot armati (devono cercare le armi)", armed >= 2, str(armed))
 		_ok("bot in movimento", moved >= 3, str(moved))
-		_ok("giocatore attaccato", pl.hp < 100.0 or pl.armor < 100.0, "hp=%d armor=%d" % [pl.hp, pl.armor])
+		_ok("giocatore attaccato", pl.hp < 100000.0 or pl.armor < 100.0, "hp=%d armor=%d" % [pl.hp, pl.armor])
 		_done()
 
 func _v(p: Vector3) -> String: return "%d,%d,%d" % [p.x, p.y, p.z]
@@ -116,10 +117,10 @@ func _play(dt: float) -> void:
 			var w: float = hd[3]; var d: float = hd[4]
 			data.H = H; data.hw = w * 0.5; data.hd = d * 0.5
 			# Apre la porta d'ingresso e cammina dentro.
-			var dr = main.nearest_door(H * Vector3(-w * 0.5 + 2.0, 0, d * 0.5 + 0.8))
+			var dr = main.nearest_door(H * Vector3(-w * 0.5 + 2.6, 0, d * 0.5 + 0.8))
 			_ok("porta trovata", dr != null)
 			if dr: main.toggle_door(dr)
-			pl.global_position = H * Vector3(-w * 0.5 + 2.0, 0.1, d * 0.5 + 1.2)
+			pl.global_position = H * Vector3(-w * 0.5 + 2.6, 0.1, d * 0.5 + 1.2)
 			pl.yaw = _yaw_to(H.basis * Vector3(0, 0, -1)) # guarda dentro la casa
 			phase = 5; t = 0.0
 		5:
@@ -128,21 +129,21 @@ func _play(dt: float) -> void:
 			var lp: Vector3 = H.affine_inverse() * pl.global_position
 			if t > 0.6 and lp.z < 0.6:
 				# Dentro: si sposta sotto la scala (vicino al muro sinistro, in fondo) e sale verso il fronte.
-				pl.global_position = H * Vector3(-data.hw + 0.24 + 0.55, 0.1, -data.hd + 0.6)
+				pl.global_position = H * Vector3(-data.hw + 0.24 + 0.82, 0.1, -data.hd + 0.9)
 				pl.yaw = _yaw_to(H.basis * Vector3(0, 0, 1))
 				phase = 6; t = 0.0
 			elif t > 4.0:
 				_ok("entra in casa", false, _v(lp)); phase = 7; t = 0.0
 		6:
 			pl.hud.move_vec = Vector2(0, -1)
-			if t > 3.5:
+			if t > 4.0:
 				var lp: Vector3 = (data.H as Transform3D).affine_inverse() * pl.global_position
-				_ok("sale al primo piano", lp.y > 2.7, _v(lp))
+				_ok("sale al primo piano", lp.y > 2.9, "%.2f" % lp.y)
 				pl.hud.move_vec = Vector2.ZERO; phase = 7; t = 0.0
 		7:
 			# Acqua del canale: si rallenta.
 			var p := Vector2(60.0, -30.0)
-			var c: Vector3 = Vector3(58.3, -1.4, -35.0)
+			var c: Vector3 = Vector3(74.5, -1.4, -35.0)
 			pl.global_position = c + Vector3(0, 0.3, 0); pl.yaw = 0.0
 			phase = 8; t = 0.0
 		8:
@@ -200,6 +201,21 @@ func _play(dt: float) -> void:
 				_ok("colpi a segno", b.hp < 100.0 or b.armor < 100.0 or b.dead, "hp %.1f armor %.1f" % [b.hp, b.armor])
 				phase = 14; t = 0.0
 		14:
+			# Pugno: il nemico è sotto il mirino a un metro e mezzo.
+			var b = main.bots[2]
+			b.global_position = pl.global_position + pl.fwd() * 1.4; b.force_stance(0)
+			data.hp_m = b.hp + b.armor
+			pl.cur = "knife"; pl.aiming = false; pl.model.set_gun("fists")
+			phase = 15; t = 0.0
+		15:
+			var b = main.bots[2]
+			var av: Vector3 = b.body_pos() - pl.cam.global_position
+			pl.yaw = atan2(-av.x, -av.z) + 0.0; pl.pitch = atan2(av.y, Vector2(av.x, av.z).length())
+			if t > 0.5 and t < 0.6: pl.hud.fire_press = true
+			if t > 1.2:
+				_ok("pugno sotto il mirino", b.hp + b.armor < data.hp_m, "%.1f -> %.1f" % [data.hp_m, b.hp + b.armor])
+				phase = 16; t = 0.0
+		16:
 			_done()
 
 func _yaw_to(dir: Vector3) -> float:
@@ -219,7 +235,7 @@ func _visual(_dt: float) -> void:
 				var b = main.bots[i]; b.set_physics_process(false)
 			phase = 2; t = 0.0
 		2:
-			var pos: Array = [[Vector3(-26, 0, 6), 2.3, -0.05], [Vector3(-60, 0, -2), -1.3, -0.02], [Vector3(55, 0, 10), 0.4, -0.1], [Vector3(-95, 0, 20), -0.9, 0.0], [Vector3(-36, 0, -16.5), 0.0, -0.05]]
+			var pos: Array = [[Vector3(-26, 0, 6), 2.3, -0.05], [Vector3(-60, 0, -2), -1.3, -0.02], [Vector3(70, 0, 8), 0.4, -0.1], [Vector3(-95, 0, 20), -0.9, 0.0], [Vector3(-49.8, 0, -13.2), 0.0, -0.08]]
 			var k := int(step_t)
 			if k >= pos.size(): phase = 3; t = 0.0; return
 			if t < 0.05:

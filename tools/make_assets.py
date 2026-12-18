@@ -162,6 +162,56 @@ d.line([216, 232, 216, 360], fill=(240, 64, 48), width=8); d.line([152, 296, 280
 ic.save(f'{out}/../icon.png')
 Image.new('RGB', (432, 432), (46, 54, 40)).save(f'{out}/../icon_bg.png')
 
+
+# --- mimetiche (ripetibili): NATO grigia urbana, Russia verde boschiva ---
+def camo(pal, seed):
+    a = np.zeros((N, N, 3)); a[...] = col(*pal[0])
+    for k, c in enumerate(pal[1:]):
+        n = fnoise(beta=2.6, seed=seed + k, lo=3)
+        m = (n > 0.58 - k * 0.02)[..., None]
+        a = np.where(m, col(*c), a)
+    a *= (0.9 + 0.15 * fnoise(beta=0.5, seed=seed + 9, lo=80))[..., None]
+    return a
+save_rgb(camo([(128, 126, 120), (92, 91, 88), (160, 158, 150), (66, 65, 62)], 60), 'camo_nato', 256)
+save_rgb(camo([(86, 100, 58), (54, 72, 40), (112, 110, 72), (40, 46, 32)], 70), 'camo_ru', 256)
+
+# --- Icone originali dei comandi (bianche/ottone su fondo trasparente) ---
+S=1024; W=(244,244,236,255); G=(190,190,182,255)
+def ring(d,r=470,w=16,col=W,gaps=((40,50),(130,140),(220,230),(310,320))):
+    c=S/2; last=0
+    for a,b in gaps:
+        d.arc([c-r,c-r,c+r,c+r],last,a,fill=col,width=w); last=b
+    d.arc([c-r,c-r,c+r,c+r],last,360,fill=col,width=w)
+def bullet(l=620,w=150,angle=45,cx=512,cy=512,flat=False):
+    B=Image.new('RGBA',(S,S),(0,0,0,0)); d=ImageDraw.Draw(B)
+    x0=cx-w/2; y0=cy-l/2; case=y0+l*.40
+    if flat: col=[W,W,W]
+    else: col=[(232,198,120,255),(198,120,72,255),(160,150,130,255)]
+    d.rectangle([x0,case,x0+w,y0+l],fill=col[0])
+    pts=[(cx,y0)]+[(x0+w*t,case-(1-(abs(t-.5)*2)**2)**.5*l*.34-l*.01 if False else case-(1-(abs(t-.5)*2)**2.2)*l*.40) for t in (.5,)]
+    tip=[(cx+np.sin(t)*w/2, case-np.cos(t)*l*.40) for t in np.linspace(-np.pi/2,np.pi/2,36)]
+    d.polygon(tip,fill=col[1])
+    d.rectangle([x0,case-l*.02,x0+w,case+l*.035],fill=(120,88,50,255) if not flat else (40,40,40,0))
+    d.rectangle([x0-w*.05,y0+l*.94,x0+w*1.05,y0+l],fill=col[2])
+    if not flat:
+        d.rectangle([x0+w*.12,case+l*.05,x0+w*.3,y0+l*.92],fill=(250,226,170,255))
+    return B.rotate(angle,resample=Image.BICUBIC,center=(cx,cy))
+def save_icon(im,n): im.resize((256,256),Image.LANCZOS).save(f'{out}/icon_{n}.dat',format='PNG')
+# Spara: proiettile in diagonale dentro un anello
+im=Image.new('RGBA',(S,S),(0,0,0,0)); d=ImageDraw.Draw(im); ring(d); im.alpha_composite(bullet(620,150,-45)); save_icon(im,'fire')
+# Ricarica: tre proiettili con freccia circolare
+im=Image.new('RGBA',(S,S),(0,0,0,0)); d=ImageDraw.Draw(im); c=S/2; r=430
+d.arc([c-r,c-r,c+r,c+r],-55,205,fill=W,width=44)
+d.arc([c-r,c-r,c+r,c+r],235,275,fill=W,width=44)
+a=np.radians(-55); p=(c+np.cos(a)*r,c+np.sin(a)*r); dirv=np.array([np.sin(a),-np.cos(a)])*-1; n=np.array([np.cos(a),np.sin(a)])
+d.polygon([tuple(np.array(p)+n*92),tuple(np.array(p)-n*92),tuple(np.array(p)-dirv*-1*0+dirv*-125)],fill=W)
+for x,y in ((372,548),(512,500),(652,548)): im.alpha_composite(bullet(380,92,0,x,y,flat=True))
+save_icon(im,'reload')
+# Mira: mirino ad anello con tacche; la scritta la disegna il gioco
+im=Image.new('RGBA',(S,S),(0,0,0,0)); d=ImageDraw.Draw(im); ring(d,r=440,w=30,gaps=((35,55),(125,145),(215,235),(305,325)))
+for a,b in (((512,8),(512,130)),((512,894),(512,1016)),((8,512),(130,512)),((894,512),(1016,512))): d.line([a,b],fill=W,width=34)
+save_icon(im,'aim')
+
 # --- audio (16 bit mono 22050 Hz) ---
 SR = 22050
 def save(name, x):

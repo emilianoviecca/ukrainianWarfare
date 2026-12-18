@@ -187,7 +187,7 @@ func _update_camera(dt: float) -> void:
 		target_node = main.spectate
 	var h := 1.75
 	if target_node == self:
-		h = [1.72, 1.22, 0.62][stance]
+		h = [1.72, 1.32, 0.62][stance]
 	var want_len := 3.3; var want_fov := 70.0; var off := 0.75
 	var z := zoom()
 	if not dead and aiming:
@@ -273,17 +273,25 @@ func _melee() -> void:
 	cool = 60.0 / data.rpm
 	model.melee()
 	main.fx.play2d("swish", -4.0, randf_range(0.9, 1.1))
+	# Il colpo va verso il punto che sta sotto il mirino, non lungo l'asse della telecamera
+	# (che è spostata dietro e a destra del soldato).
+	var co := cam.global_position; var cf := -cam.global_transform.basis.z
+	var far := co + cf * (arm.spring_length + float(data.range) + 2.5)
+	var h0: Dictionary = main.ray(co, far, 1 | 2, [get_rid()])
+	var aimp: Vector3 = h0.position if not h0.is_empty() else far
 	var o := eye_pos()
-	var f := -cam.global_transform.basis.z
+	var f := (aimp - o).normalized()
 	var to := o + f * float(data.range)
 	var hit: Dictionary = main.ray(o, to, 1 | 2, [get_rid()])
 	if hit.is_empty():
 		# Margine: colpisce chi è proprio davanti anche se il mirino è leggermente spostato.
 		for e in main.enemies():
 			if e.dead: continue
-			var v: Vector3 = e.body_pos() - o
-			if v.length() < data.range + 0.3 and f.angle_to(v) < 0.5:
-				hit = {"collider": e, "position": e.body_pos()}; break
+			for pnt in [e.body_pos(), e.head_pos()]:
+				var v: Vector3 = pnt - o
+				if v.length() < data.range + 0.35 and f.angle_to(v) < 0.45:
+					hit = {"collider": e, "position": pnt}; break
+			if not hit.is_empty(): break
 	if hit.is_empty(): return
 	var col = hit.collider
 	if col.has_method("is_head_hit") and not col.dead:

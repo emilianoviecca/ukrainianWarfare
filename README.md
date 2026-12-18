@@ -1,6 +1,6 @@
 # Ukrainian Warfare
 
-Sparatutto in terza persona per Android, in stile battle royale. Un piccolo villaggio di casette circondato da un bosco, con canali, ponti e rocce. Si gioca da soldato NATO (mimetica grigia) contro 4 soldati russi (mimetica verde) comandati dal telefono: si parte disarmati, si trovano armi e munizioni a terra e vince chi resta in piedi.
+Sparatutto in terza persona per Android, in stile battle royale. Un piccolo villaggio di casette circondato da un bosco, con canali, ponti e rocce. Si gioca da soldato NATO (mimetica grigia) contro 4 soldati russi (mimetica verde) comandati dal telefono: tutti partono disarmati, anche i nemici, che devono perlustrare le case per trovare un'arma. Vince chi resta in piedi.
 
 Progetto personale, non destinato a store.
 
@@ -16,7 +16,8 @@ Progetto personale, non destinato a store.
 - Le armi si trovano con un solo caricatore; le scatole di munizioni sono sparse nelle case, vicino alle rocce e nel bosco. I nemici eliminati lasciano a terra il loro equipaggiamento.
 - Armatura: parte da 100 e assorbe il 60% del danno al corpo finché non si azzera. Non se ne trovano altre.
 - I colpi alla testa fanno più danno e ignorano l'armatura.
-- Case a uno o due piani: porte che si aprono e chiudono, finestre senza vetri, scale interne.
+- Case a uno o due piani in scala reale (soffitti a 3,2 m): porte che si aprono e chiudono, finestre senza vetri, scale interne, arredi.
+- I soldati sono modellati in scala reale (1,80 m), con posture e animazioni calcolate dal gioco.
 
 | Arma | Tipo | Danno | Fuoco | Mirino | Caricatore |
 |---|---|---|---|---|---|
@@ -28,7 +29,7 @@ Progetto personale, non destinato a store.
 
 ## Installazione sul telefono
 
-Dal telefono [scarica l'APK](https://github.com/emilianoviecca/ukrainianWarfare/raw/main/apk/UkrainianWarfare.apk), aprilo e autorizza l'installazione da quella sorgente. La versione 0.5 si installa come app nuova: la vecchia versione di Hostomel si può disinstallare.
+Dal telefono [scarica l'APK](https://github.com/emilianoviecca/ukrainianWarfare/raw/main/apk/UkrainianWarfare.apk), aprilo e autorizza l'installazione da quella sorgente. Dalla versione 0.5 il gioco si installa come app nuova: la vecchia versione di Hostomel si può disinstallare.
 
 ## Struttura
 
@@ -36,6 +37,7 @@ Dal telefono [scarica l'APK](https://github.com/emilianoviecca/ukrainianWarfare/
 |---|---|
 | `scripts/world.gd` | Mappa: terreno, villaggio, case con porte e scale, bosco, canali, ponti, rocce, navigazione dei nemici |
 | `scripts/soldier.gd` | Base comune a giocatori e nemici: vita, armatura, posture, colpi alla testa |
+| `scripts/humanoid.gd` | Modello del soldato, armi in mano, animazioni |
 | `scripts/player.gd` | Giocatore, armi, mirini, camera in terza persona |
 | `scripts/bot.gd` | Intelligenza dei nemici |
 | `scripts/main.gd` | Regole di partita, oggetti a terra, porte, sincronizzazione di rete |
@@ -43,8 +45,7 @@ Dal telefono [scarica l'APK](https://github.com/emilianoviecca/ukrainianWarfare/
 | `scripts/hud.gd` | Comandi touch, interfaccia, menu e sala d'attesa |
 | `scripts/weapons.gd` | Caratteristiche delle armi |
 | `scripts/autotest.gd` | Collaudo automatico (escluso dall'APK) |
-| `tools/make_assets.py` | Genera texture, icona e suoni |
-| `tools/make_soldiers.py` | Dipinge le mimetiche sui modelli dei soldati |
+| `tools/make_assets.py` | Genera texture, mimetiche, icone e suoni |
 | `tools/sign_apk.py` | Firma l'APK (schema v2) senza Android SDK |
 
 ## Compilazione
@@ -68,6 +69,4 @@ xvfb-run godot --resolution 1600x720 -- --test=visual --out=/tmp/shots       # i
 
 ## Crediti
 
-Soldati: [Blocky Characters](https://kenney.nl/assets/blocky-characters) di Kenney, licenza CC0, con divise ridipinte (`tools/make_soldiers.py`).
-
-Texture, suoni, case, alberi e rocce sono generati via codice.
+Soldati, armi, texture, suoni, case, alberi e rocce sono generati via codice.

@@ -332,17 +332,18 @@ func _host_drop(it: Dictionary, p: Vector3) -> void:
 	_add_loot(id, clean, p)
 	if net.online(): _rpc_loot_add.rpc(id, clean, p)
 
-# Il bot sceglie l'oggetto più utile vicino a sé.
+# Il bot non sa dove sono le armi: sceglie solo tra gli oggetti che vede da vicino.
 func loot_for_bot(b) -> int:
 	var best := -1; var bs := -1e9
 	var taken := {}
 	for o in bots:
 		if o != b and o.loot_goal >= 0: taken[o.loot_goal] = true
+	var eye: Vector3 = b.eye_pos()
 	for id in loot:
 		if taken.has(id): continue
 		var it: Dictionary = loot[id]; var t: String = it.t
 		var d: float = b.global_position.distance_to(it.p)
-		if d > 140.0: continue
+		if d > 18.0 or absf(it.p.y - b.global_position.y) > 1.8: continue
 		var v := 0.0
 		if t.begins_with("ammo_"):
 			var w := t.substr(5)
@@ -352,8 +353,24 @@ func loot_for_bot(b) -> int:
 		elif t == "desert_eagle": v = 70.0 if b.slots.pistol == "" else -1.0
 		elif t == "knife": v = 30.0 if b.slots.knife == "" else -1.0
 		if v <= 0.0: continue
-		var score := v - d * 0.8
+		if d > 3.5 and not ray(eye, it.p + Vector3(0, 0.25, 0), 1).is_empty(): continue
+		var score := v - d * 2.0
 		if score > bs: bs = score; best = id
+	return best
+
+# Prossimo punto da perlustrare: l'interno di una casa non ancora visitata, la più vicina.
+func explore_point(b):
+	var best = null; var bd := 1e9
+	for hi in world.houses.size():
+		var pts: Array = world.houses[hi]["in"]
+		for k in pts.size():
+			var key: int = hi * 10 + k
+			if b.visited.has(key): continue
+			var p: Vector3 = pts[k]
+			# Il piano di sopra si visita solo dopo il piano terra della stessa casa.
+			if k > 0 and not b.visited.has(hi * 10): continue
+			var d: float = b.global_position.distance_to(p) + (0.0 if k == 0 else -20.0)
+			if d < bd: bd = d; best = [key, p]
 	return best
 
 func bot_pick(b, id: int) -> void:
