@@ -23,7 +23,7 @@ func _stream(name_s: String, loop := false) -> AudioStreamWAV:
 
 func setup() -> void:
 	var img := Image.new(); img.load_png_from_buffer(FileAccess.get_file_as_bytes("res://assets/smoke.dat")); tex_smoke = ImageTexture.create_from_image(img)
-	for n in ["ak", "pistol", "svd", "enemy", "boom", "reload", "hit", "hurt", "pick", "step"]:
+	for n in ["sniper", "terminator", "wasp", "deagle", "enemy", "reload", "hit", "dry", "hurt", "pick", "step", "swish", "thud", "door", "splash"]:
 		streams[n] = _stream(n)
 	var trm := BoxMesh.new(); trm.size = Vector3(0.035, 0.035, 1.0); trm.material = _unshaded(Color(1.0, 0.85, 0.45, 0.9), true)
 	for i in 28:
@@ -45,10 +45,11 @@ func setup() -> void:
 		var b := MeshInstance3D.new(); b.mesh = bm; b.material_override = mt; b.visible = false; b.cast_shadow = 0; add_child(b)
 		booms.append({"n": b, "t": 0.0, "m": mt})
 	for i in 12:
-		var a := AudioStreamPlayer3D.new(); a.unit_size = 22.0; a.max_distance = 520.0; a.attenuation_filter_cutoff_hz = 9000; add_child(a); sfx3d.append(a)
+		var a := AudioStreamPlayer3D.new(); a.unit_size = 18.0; a.max_distance = 420.0; a.attenuation_filter_cutoff_hz = 9000; add_child(a); sfx3d.append(a)
 	for i in 5:
 		var a := AudioStreamPlayer.new(); add_child(a); sfx2d.append(a)
-	var w := AudioStreamPlayer.new(); w.stream = _stream("wind", true); w.volume_db = -19.0; w.autoplay = true; add_child(w)
+	var w := AudioStreamPlayer.new(); w.stream = _stream("wind", true); w.volume_db = -21.0; w.autoplay = true; add_child(w)
+	var bd := AudioStreamPlayer.new(); bd.stream = _stream("birds", true); bd.volume_db = -20.0; bd.autoplay = true; add_child(bd)
 
 func play2d(n: String, db := 0.0, pitch := 1.0) -> void:
 	var a: AudioStreamPlayer = sfx2d[i_2d]; i_2d = (i_2d + 1) % sfx2d.size()
@@ -80,7 +81,6 @@ func explosion(p: Vector3, big := 11.0) -> void:
 	var e = booms[i_bm]; i_bm = (i_bm + 1) % booms.size()
 	e.n.global_position = p + Vector3.UP * 3; e.n.visible = true; e.t = 0.42; e.s = big
 	puff(p + Vector3.UP * 3, Color(0.17, 0.16, 0.15, 0.85), big * 0.95, 1.3)
-	play3d("boom", p, 5.0, randf_range(0.82, 1.15))
 
 func _process(dt: float) -> void:
 	for e in tracers:

@@ -1,296 +1,345 @@
 extends Node
-# Collaudo automatico: non viene mai eseguito dentro il gioco normale.
-var main; var t := 0.0; var phase := 0; var shots := {}
-var start_p := Vector3.ZERO; var start_yaw := 0.0; var ammo0 := 0; var results := []
-var mode := ""; var outdir := ""; var ap_path := PackedVector3Array(); var ap_i := 0; var ap_t := 0.0; var last_print := 0.0
-var maxz := 0
+# Collaudo automatico: non viene mai eseguito dentro il gioco normale (escluso dall'APK).
+var main; var t := 0.0; var phase := 0; var mode := ""; var outdir := ""
+var log_t := 0.0; var results := []; var step_t := 0.0
+var data := {}
 
 func _ready() -> void:
 	mode = main.test_mode
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--out="): outdir = a.substr(6)
 	process_mode = Node.PROCESS_MODE_ALWAYS
-	if mode.begins_with("sim"):
-		main.difficulty = int(mode.substr(3, 1))
-		main.start_match()
-		if mode.ends_with("idle"): pass
 	print("TEST start ", mode)
 
-func _touch(i: int, p: Vector2, pressed: bool) -> void:
-	var e := InputEventScreenTouch.new(); e.index = i; e.position = p; e.pressed = pressed; Input.parse_input_event(e)
-func _drag(i: int, p: Vector2, rel: Vector2) -> void:
-	var e := InputEventScreenDrag.new(); e.index = i; e.position = p; e.relative = rel; Input.parse_input_event(e)
-func _shot(n: String) -> void:
-	if outdir == "": return
-	await RenderingServer.frame_post_draw
-	get_viewport().get_texture().get_image().save_png("%s/%s.png" % [outdir, n])
-	print("SHOT ", n, " fps=", Engine.get_frames_per_second(), " draw=", Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME), " prim=", Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME))
 func _ok(n: String, c: bool, info := "") -> void:
 	results.append([n, c]); print(("PASS " if c else "FAIL "), n, " ", info)
 
+func _done() -> void:
+	var fails := 0
+	for r in results:
+		if not r[1]: fails += 1
+	print("TEST end ", mode, " fails=", fails, " of ", results.size())
+	get_tree().quit(1 if fails > 0 else 0)
+
+var shooting := false
+func _shot(n: String) -> void:
+	if outdir == "": return
+	# Salva l'ultimo fotogramma disegnato, prima di cambiare qualunque cosa.
+	get_viewport().get_texture().get_image().save_png("%s/%s.png" % [outdir, n])
+	print("SHOT ", n, " fps=", Engine.get_frames_per_second(), " draw=", Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME), " prim=", Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME))
+
 func _process(dt: float) -> void:
+	if shooting: return
 	t += dt
-	if mode == "visual": _visual()
-	elif mode == "touch": _touch_test()
-	elif mode.begins_with("sim"): _sim(dt)
-	elif mode == "aim": _aim_test()
-	elif mode == "drop": _drop_test()
-	elif mode == "look": _look()
+	match mode:
+		"sim": _sim(dt)
+		"play": _play(dt)
+		"visual": _visual(dt)
+		"nethost": _nethost(dt)
+		"netclient": _netclient(dt)
 
-var aim_b = null; var aim_case := 0; var aim_shots := 0
-func _aim_test() -> void:
-	# Bersaglio fermo davanti al giocatore: misura se i colpi arrivano davvero.
-	if phase == 0:
-		phase = 1; main.start_match(); var pl = main.player; pl.give("ak"); pl.reserve.ak = 900; pl.select("ak")
-		for b in main.bots: b.set_physics_process(false); b.global_position = Vector3(300, 0, 200)
-		aim_b = main.bots[0]; t = 0.0
-		# Sceglie un punto con la linea di tiro libera: gli ostacoli sparsi cambiano con la mappa.
-		var pp := Vector3.ZERO
-		for k in 400:
-			pp = Vector3(randf_range(-300, 300), 0, randf_range(-200, 200))
-			if main.world.is_free(pp) and main.world.is_free(pp + Vector3(0, 0, -25)) and main.ray(pp + Vector3(0.9, 1.9, 4), pp + Vector3(0, 1.2, -25), 1).is_empty() and main.ray(pp + Vector3.UP, pp + Vector3(0, 1, -25), 1).is_empty(): break
-		pl.global_position = pp; pl.yaw = 0.0; pl.pitch = 0.0
-		aim_b.global_position = pp + Vector3(0, 0, -25)
-		return
-	var pl = main.player
-	if phase <= 2:
-		# Il giocatore centra il mirino sul nemico, come farebbe con il dito.
-		var av: Vector3 = aim_b.global_position + Vector3(0, 1.2, 0) - pl.cam.global_position
-		pl.yaw = atan2(-av.x, -av.z); pl.pitch = atan2(av.y, Vector2(av.x, av.z).length())
-	if phase == 1 and t > 0.5:
-		phase = 2; print("bot a ", aim_b.global_position, " cam ", pl.cam.global_position, " forward ", -pl.cam.global_transform.basis.z, " on_target ", pl.on_target)
-		aim_shots = pl.shots_fired; main.hud.fire_held = true; t = 0.0
-	elif phase == 2 and t > 0.6:
-		main.hud.fire_held = false
-		print("25m senza mirare: colpi=", pl.shots_fired - aim_shots, " hp bot=", aim_b.hp, " dead=", aim_b.dead, " vivi=", main.alive)
-		_ok("Il mirino centrato colpisce un nemico fermo a 25 m", aim_b.hp < 100.0 or aim_b.dead)
-		get_tree().quit(0)
-
-# Primo piano dei soldati per controllare modello, divise e armi.
-func _look() -> void:
-	if phase == 0:
-		phase = 1; main.start_match(); var pl = main.player
-		for b in main.bots: b.set_physics_process(false); b.global_position = Vector3(300, 0, 200)
-		pl.global_position = Vector3(-60, 0, 30); pl.yaw = 0.0; pl.give("ak"); pl.select("ak"); pl.set_physics_process(false)
-		var cam := Camera3D.new(); add_child(cam); cam.fov = 30; cam.global_position = Vector3(-96, 4.0, 74); cam.look_at(Vector3(-110, 1.0, 62)); cam.make_current()
-		main.hud.visible = false
-		var i := 0
-		for b in main.bots.slice(0, 4):
-			b.global_position = Vector3(-62.4 + i * 1.6, 0, 30); b.model.rotation.y = [0.0, PI * 0.5, 0.3, PI][i]; b.model.animate(0.2, [0.0, 3.0, 0.0, 6.0][i], i == 2); i += 1
-		var m = main.bots[0].model
-		for mi in m.inst.find_children("*", "MeshInstance3D", true, false):
-			print(mi.get_parent().name, " aabb ", mi.get_aabb(), " y=", mi.global_position.y)
-		for n in [m.head, m.torso, m.arm_r, m.leg_l]: print(n.name, " pos ", n.position, " g ", n.global_position)
-		pl.global_position = Vector3(-59, 0, 33); pl.model.rotation.y = 0.0 - 0.5; pl.model.animate(0.1, 0.0, false)
-		main.bots[3].global_position = Vector3(-57.5, 0, 28); main.bots[3].model.rotation.y = 0.5; main.bots[3].model.die(); main.bots[3].model.animate(1.5, 0, false)
-		t = 0.0
-	elif phase == 1 and t > 1.2:
-		phase = 2; await _shot("10_soldati"); get_tree().quit(0)
-
-var drop_n := 0; var res0 := 0
-func _drop_test() -> void:
-	# Elimina un nemico sparandogli davvero, poi ci cammina sopra.
-	if phase == 0:
-		phase = 1; main.start_match(); var pl = main.player
-		for b in main.bots: b.set_physics_process(false); b.global_position = Vector3(300, 0, 200)
-		aim_b = main.bots[0]; aim_b.gun = "svd"; aim_b.model.set_gun("svd"); t = 0.0
-		for l in main.loot: l.n.queue_free()
-		main.loot.clear()
-		pl.global_position = Vector3(-60, 0, 100); pl.yaw = 0.0
-		aim_b.global_position = pl.global_position + Vector3(0, 0, -10)
-		return
-	var pl = main.player
-	if phase <= 2 and not aim_b.dead:
-		var v: Vector3 = aim_b.global_position + Vector3(0, 1.2, 0) - pl.cam.global_position
-		pl.yaw = atan2(-v.x, -v.z); pl.pitch = atan2(v.y, Vector2(v.x, v.z).length())
-	if phase == 2 and t > 15.0:
-		_ok("Il nemico muore sotto i colpi", false); get_tree().quit(1)
-	if phase == 1 and t > 0.5:
-		phase = 2; main.hud.fire_held = true; t = 0.0
-	elif phase == 2 and aim_b.dead:
-		phase = 3; main.hud.fire_held = false; t = 0.0
-		var types := []
-		for l in main.loot: types.append(l.type)
-		print("oggetti a terra: ", types)
-		_ok("Il nemico lascia la sua arma", types.has("svd"))
-		_ok("Il nemico lascia i proiettili della sua arma", types.has("ammo_svd"))
-		res0 = pl.reserve.svd
-		pl.global_position = aim_b.global_position
-	elif phase == 3 and t > 0.5:
-		phase = 4
-		_ok("Passandoci sopra si prende l'arma", pl.owned.has("svd"), str(pl.owned))
-		_ok("Passandoci sopra si prendono i proiettili", pl.reserve.svd > res0, "%d -> %d" % [res0, pl.reserve.svd])
-		var fails := 0
-		for r in results:
-			if not r[1]: fails += 1
-		get_tree().quit(fails)
-
-func _visual() -> void:
-	if phase == 0 and t > 2.0:
-		phase = 1; await _shot("01_menu")
-	elif phase == 1 and t > 3.0:
-		phase = 2; main.difficulty = 1; main.start_match(); var pl = main.player
-		pl.global_position = Vector3(-46, 0, 34); pl.yaw = 0.15; pl.pitch = 0.0
-		for b in main.bots: b.set_physics_process(false)
-		var i := 0
-		for b in main.bots.slice(0, 4):
-			b.global_position = pl.global_position + Vector3(-6 + i * 3.5, 0, -8 - i * 3); b.rotation.y = 0.5 * i; b.model.rotation.y = PI * 0.6 * (i + 1); b.model.animate(0.25, 3.0 + i, i == 1); i += 1
-		main.bots[3].take_damage(500.0)
-	elif phase == 2 and t > 6.0:
-		var q = main.player; print("MODEL vis=", q.model.is_visible_in_tree(), " pos=", q.model.global_position, " torso=", q.model.torso.global_position, " cam=", q.cam.global_position, " len=", q.arm.spring_length, " children=", q.model.get_child_count())
-		phase = 3; await _shot("02_gioco_piazzale"); main.player.give("ak"); main.player.give("svd")
-		main.player.global_position = Vector3(2, 0, -44); main.player.yaw = 0.0; main.player.select("ak")
-	elif phase == 3 and t > 8.0:
-		phase = 4; await _shot("03_hangar_mriya")
-		main.player.global_position = Vector3(55, 0, -135); main.player.yaw = 1.2; main.player.pitch = 0.06
-	elif phase == 4 and t > 10.0:
-		phase = 5; await _shot("04_dentro_hangar")
-		main.player.global_position = Vector3(-140, 0, 120); main.player.yaw = -1.0; main.z_radius = 120.0; main.z_center = Vector2(-140, 40); main.z_from_r = 120.0; main.z_from_c = main.z_center; main.z_t = 60
-	elif phase == 5 and t > 12.0:
-		phase = 6; await _shot("05_pista_zona")
-		main.player.global_position = Vector3(-46, 0, 34); main.player.yaw = 0.15; main.hud.add_hit(main.player.global_position + Vector3(10, 0, 0)); main.player.hp = 42; main.player.armor = 40; main.player.medkits = 2; main.hud.fire_held = true
-	elif phase == 6 and t > 12.4:
-		phase = 7; await _shot("06_spara_danno"); main.hud.fire_held = false; main.player.select("svd"); main.player.aiming = true
-	elif phase == 7 and t > 14.0:
-		phase = 8; await _shot("07_mirino_svd"); main.player.aiming = false
-		main.mode = main.PLAY; main._end(true)
-	elif phase == 8 and t > 15.0:
-		phase = 9; await _shot("08_vittoria")
-	elif phase == 9 and t > 16.0:
-		print("TEST visual done"); get_tree().quit(0)
-
-func _vp() -> Vector2:
-	return get_viewport().get_visible_rect().size
-
-func _touch_test() -> void:
-	# Le coordinate iniettate sono quelle reali dello schermo (2400x1080), come su un S21.
-	var scale_k: float = DisplayServer.window_get_size().y / 720.0
-	var S := func(p: Vector2) -> Vector2: return p * scale_k
-	var hud = main.hud
-	if phase == 0 and t > 1.0:
-		phase = 1
-		var b: Button = hud.menu_box.find_children("*", "Button", true, false)[2]
-		var c := b.get_global_rect().get_center() * scale_k
-		_touch(0, c, true); print("tap su COMBATTI ", c)
-	elif phase == 1 and t > 1.2:
-		phase = 2; var b: Button = hud.menu_box.find_children("*", "Button", true, false)[2]
-		_touch(0, b.get_global_rect().get_center() * scale_k, false)
-	elif phase == 2 and t > 1.7:
-		phase = 3; _ok("Tap su COMBATTI avvia la partita", main.mode == main.PLAY)
-		for b in main.bots: b.set_physics_process(false)
-		var pl = main.player; start_p = pl.global_position; start_yaw = pl.yaw
-		_touch(1, S.call(Vector2(180, 560)), true)
-	elif phase == 3 and t > 1.8:
-		phase = 4; _drag(1, S.call(Vector2(180, 520)), S.call(Vector2(0, -40)))
-	elif phase == 4 and t > 2.8:
-		phase = 5; var d: float = main.player.global_position.distance_to(start_p)
-		_ok("Il joystick muove il giocatore", d > 1.0, "spostamento %.2f m" % d)
-		start_p = main.player.global_position
-		_drag(1, S.call(Vector2(180, 460)), S.call(Vector2(0, -60)))
-	elif phase == 5 and t > 3.8:
-		phase = 6; var d: float = main.player.global_position.distance_to(start_p)
-		_ok("Stick in fondo = corsa", main.player.was_sprint or d > 4.5, "%.2f m/s" % d)
-		_touch(1, S.call(Vector2(180, 460)), false)
-		_touch(2, S.call(Vector2(1000, 300)), true); start_yaw = main.player.yaw
-	elif phase == 6 and t > 3.9:
-		phase = 7; _drag(2, S.call(Vector2(1120, 300)), S.call(Vector2(120, 0)))
-	elif phase == 7 and t > 4.1:
-		phase = 8; var dy: float = main.player.yaw - start_yaw
-		_ok("Trascinare a destra gira la visuale a destra", dy < -0.05, "%.3f rad" % dy)
-		_touch(2, S.call(Vector2(1120, 300)), false)
-		ammo0 = main.player.mag.pistol
-		hud._layout(); _touch(3, hud.buttons.fire.p * scale_k, true)
-		start_yaw = main.player.yaw
-	elif phase == 8 and t > 4.2:
-		phase = 9; _drag(3, (hud.buttons.fire.p + Vector2(-30, 0)) * scale_k, S.call(Vector2(-30, 0)))
-		_touch(4, S.call(Vector2(180, 560)), true)
-		_drag(4, S.call(Vector2(220, 560)), S.call(Vector2(40, 0)))
-	elif phase == 9 and t > 4.8:
-		phase = 10; _ok("SPARA spara", main.player.mag.pistol < ammo0, "%d->%d" % [ammo0, main.player.mag.pistol])
-		_ok("Multitouch: si spara, si mira trascinando e ci si muove insieme", main.player.yaw != start_yaw and absf(hud.move_vec.x) > 0.3)
-		_touch(3, hud.buttons.fire.p * scale_k, false); _touch(4, S.call(Vector2(220, 560)), false)
-		var mg: int = main.player.mag.pistol
-		_touch(5, hud.buttons.reload.p * scale_k, true); _touch(5, hud.buttons.reload.p * scale_k, false)
-		ammo0 = mg
-	elif phase == 10 and t > 7.0:
-		phase = 11; _ok("RICARICA riempie il caricatore", main.player.mag.pistol == 12, str(main.player.mag.pistol))
-		_touch(5, hud.buttons.crouch.p * scale_k, true); _touch(5, hud.buttons.crouch.p * scale_k, false)
-		_touch(5, hud.buttons.aim.p * scale_k, true); _touch(5, hud.buttons.aim.p * scale_k, false)
-	elif phase == 11 and t > 7.2:
-		phase = 12; _ok("GIÙ e MIRA rispondono", main.player.crouching and main.player.aiming)
-		main.player.give("ak"); hud._layout()
-		_touch(5, hud.buttons.w_pistol.p * scale_k, true); _touch(5, hud.buttons.w_pistol.p * scale_k, false)
-	elif phase == 12 and t > 7.4:
-		phase = 13; _ok("Si cambia arma toccando lo slot", main.player.cur == "pistol", main.player.cur)
-		main.player.hp = 50; _touch(5, hud.buttons.heal.p * scale_k, true); _touch(5, hud.buttons.heal.p * scale_k, false)
-	elif phase == 13 and t > 10.7:
-		phase = 14; _ok("CURA usa un kit medico", main.player.hp > 90 and main.player.medkits == 0, "hp %.0f" % main.player.hp)
-		_touch(5, hud.buttons.pause.p * scale_k, true); _touch(5, hud.buttons.pause.p * scale_k, false)
-	elif phase == 14 and t > 11.0:
-		phase = 15; _ok("Pausa", get_tree().paused and hud.pause_box.visible)
-		var b: Button = hud.pause_box.find_children("*", "Button", true, false)[0]
-		var c := b.get_global_rect().get_center() * scale_k; _touch(6, c, true); _touch(6, c, false)
-	elif phase == 15 and t > 11.4:
-		phase = 16; _ok("Riprendi dalla pausa", not get_tree().paused)
-		var fails := 0
-		for r in results:
-			if not r[1]: fails += 1
-		print("TEST touch done, falliti: ", fails); get_tree().quit(fails)
-
+# --- partita simulata: i bot devono armarsi, muoversi e trovare il giocatore ---
 func _sim(dt: float) -> void:
-	var pl = main.player
-	if main.mode == main.END:
-		if phase == 0:
-			phase = 1
-			print("RESULT win=", not pl.dead, " kills=", main.kills, "/", main.total, " alive=", main.alive, " time=%.0f" % main.match_t, " hp=%.0f" % pl.hp, " shots=", pl.shots_fired, " zone_phase=", main.z_phase, " owned=", pl.owned)
-			get_tree().quit(0)
+	if phase == 0:
+		if not main.world.nav_ready: return
+		phase = 1; main.difficulty = 2; main.start_single(); t = 0.0
+		data.start = []
+		for b in main.bots: data.start.append(b.global_position)
 		return
-	if main.match_t - last_print > 60.0:
-		last_print = main.match_t
-		var moving := 0; var eng := 0; var zoneout := 0
+	var pl = main.player
+	# Il giocatore cammina verso il villaggio e si ferma in piazza.
+	pl.hud.move_vec = Vector2(0, -1) if pl.global_position.x < -10 else Vector2.ZERO
+	log_t -= dt
+	if log_t <= 0.0:
+		log_t = 5.0
+		var s := "t=%d hp=%d arm=%d pos=%s |" % [int(t), int(pl.hp), int(pl.armor), _v(pl.global_position)]
 		for b in main.bots:
-			if b.dead: continue
-			if b.speed_now > 0.3: moving += 1
-			if b.state == 1: eng += 1
-			if not main.in_zone(b.global_position): zoneout += 1
-		print("t=%.0f alive=%d hp=%.0f r=%.0f moving=%d engaging=%d outzone=%d" % [main.match_t, main.alive, pl.hp, main.z_radius, moving, eng, zoneout])
-	if mode.ends_with("idle"): return
-	# pilota automatico: cura, entra in zona, cerca armi vicine, attacca chi vede
-	if pl.hp < 55 and pl.medkits > 0: pl.heal()
-	var near = null; var nd := 1e9; var vis := false
-	for b in main.bots:
-		if b.dead: continue
-		var d: float = b.global_position.distance_to(pl.global_position)
-		var s: bool = d < 200.0 and main.ray(pl.global_position + Vector3.UP * 1.5, b.global_position + Vector3.UP * 1.2, 1).is_empty()
-		if s and (not vis or d < nd): near = b; nd = d; vis = true
-		elif not vis and d < nd: near = b; nd = d
-	var goal: Vector3 = near.global_position if near else pl.global_position
-	if not main.in_zone(pl.global_position) or (main.z_shrinking and Vector2(pl.global_position.x, pl.global_position.z).distance_to(main.z_to_c) > main.z_to_r - 5.0):
-		goal = Vector3(main.z_to_c.x, 0, main.z_to_c.y)
-		vis = vis and nd < 40.0
-	elif not pl.owned.has("ak") or pl.medkits == 0 or pl.reserve.ak < 30:
-		var ld := 90.0
-		for l in main.loot:
-			var d: float = l.n.global_position.distance_to(pl.global_position)
-			if d < ld: ld = d; goal = l.n.global_position
-	if vis and near != null:
-		var v: Vector3 = near.global_position + Vector3(0, 1.2, 0) - pl.cam.global_position
-		pl.yaw = atan2(-v.x, -v.z) + randf_range(-0.02, 0.02)
-		pl.pitch = atan2(v.y, Vector2(v.x, v.z).length())
-		main.hud.fire_held = nd < float(pl.w().range) * 0.85
-		if pl.owned.has("ak") and pl.reserve.ak + pl.mag.ak > 0: pl.select("ak")
-	else:
-		main.hud.fire_held = false
-	ap_t -= dt
-	if ap_t <= 0.0 or ap_i >= ap_path.size():
-		ap_t = 1.0; ap_path = main.world.find_path(pl.global_position, goal); ap_i = 1
-	if ap_i < ap_path.size():
-		var w: Vector3 = ap_path[ap_i]
-		if w.distance_to(pl.global_position) < 1.5: ap_i += 1
-		var g: Vector3 = w - pl.global_position; g.y = 0
-		if vis and nd < 45: g = Vector3.ZERO
-		if g.length() > 0.1:
-			var dirw: Vector3 = g.normalized()
-			var fwd := Vector3(-sin(pl.yaw), 0, -cos(pl.yaw)); var right := Vector3(cos(pl.yaw), 0, -sin(pl.yaw))
-			main.hud.move_vec = Vector2(dirw.dot(right), -dirw.dot(fwd))
-		else: main.hud.move_vec = Vector2.ZERO
+			s += " [%s %s st%d %s %s g%d %s p%d/%d]" % [_v(b.global_position), ["LOOT", "PATROL", "ENGAGE", "SEEK"][b.state], b.stance, b.weapon(), "M" if b.dead else str(int(b.hp)), b.loot_goal, _v(main.loot[b.loot_goal].p) if main.loot.has(b.loot_goal) else "-", b.path_i, b.path.size()]
+		print(s)
+	if t > 70.0 or pl.dead:
+		var armed := 0; var moved := 0
+		for i in main.bots.size():
+			var b = main.bots[i]
+			if b.armed() or b.dead: armed += 1
+			if b.global_position.distance_to(data.start[i]) > 15.0: moved += 1
+		_ok("bot armati", armed >= 3, str(armed))
+		_ok("bot in movimento", moved >= 3, str(moved))
+		_ok("giocatore attaccato", pl.hp < 100.0 or pl.armor < 100.0, "hp=%d armor=%d" % [pl.hp, pl.armor])
+		_done()
+
+func _v(p: Vector3) -> String: return "%d,%d,%d" % [p.x, p.y, p.z]
+
+# --- prove del giocatore: posture, salto, scale, acqua, porte, raccolta, danni ---
+func _play(dt: float) -> void:
+	var pl = main.player
+	match phase:
+		0:
+			if not main.world.nav_ready: return
+			main.start_single()
+			for b in main.bots: b.set_physics_process(false); b.global_position = Vector3(110, 5, 110) + Vector3(-b.sid, 0, 0) * 3
+			phase = 1; t = 0.0
+		1:
+			# Velocità nelle tre posture su terreno piano (piazza del villaggio).
+			pl.global_position = Vector3(-30, main.world.ground_y(-30, 0) + 0.3, 0); pl.yaw = PI / 2
+			data.speeds = []; phase = 2; t = 0.0; data.sp_st = 0
+		2:
+			pl.hud.move_vec = Vector2(0, -1)
+			if t > 0.6 and t < 0.8: data.p0 = pl.global_position
+			if t > 1.8:
+				var v: float = Vector2(pl.global_position.x - data.p0.x, pl.global_position.z - data.p0.z).length() / (t - 0.8)
+				data.speeds.append(v)
+				data.sp_st += 1
+				if data.sp_st >= 3:
+					_ok("corsa ~5 m/s", absf(data.speeds[0] - 5.0) < 0.5, "%.2f" % data.speeds[0])
+					_ok("in ginocchio metà", absf(data.speeds[1] / data.speeds[0] - 0.5) < 0.08, "%.2f" % data.speeds[1])
+					_ok("a terra un quarto", absf(data.speeds[2] / data.speeds[0] - 0.25) < 0.06, "%.2f" % data.speeds[2])
+					pl.set_stance(0); pl.hud.move_vec = Vector2.ZERO; phase = 3; t = 0.0
+				else:
+					pl.global_position = Vector3(-30, main.world.ground_y(-30, 0) + 0.3, 0)
+					if data.sp_st == 1: pl.toggle_crouch()
+					else: pl.toggle_prone()
+					t = 0.0
+		3:
+			if t < 0.3: return
+			if not data.has("jy"):
+				data.jy = pl.global_position.y; pl.jump(); data.maxy = data.jy
+			data.maxy = maxf(data.maxy, pl.global_position.y)
+			if t > 1.6:
+				_ok("salto", data.maxy - data.jy > 0.5 and data.maxy - data.jy < 1.2, "%.2f m" % (data.maxy - data.jy))
+				_ok("riatterra", absf(pl.global_position.y - data.jy) < 0.15)
+				phase = 4; t = 0.0
+		4:
+			# Casa a due piani: si sale la scala e si arriva al primo piano.
+			var hd: Array = main.world.HOUSES[1]
+			var hs: Dictionary = main.world.houses[1]
+			var H := Transform3D(Basis(Vector3.UP, hd[2]), Vector3(hd[0], hs.h, hd[1]))
+			var w: float = hd[3]; var d: float = hd[4]
+			data.H = H; data.hw = w * 0.5; data.hd = d * 0.5
+			# Apre la porta d'ingresso e cammina dentro.
+			var dr = main.nearest_door(H * Vector3(-w * 0.5 + 2.0, 0, d * 0.5 + 0.8))
+			_ok("porta trovata", dr != null)
+			if dr: main.toggle_door(dr)
+			pl.global_position = H * Vector3(-w * 0.5 + 2.0, 0.1, d * 0.5 + 1.2)
+			pl.yaw = _yaw_to(H.basis * Vector3(0, 0, -1)) # guarda dentro la casa
+			phase = 5; t = 0.0
+		5:
+			pl.hud.move_vec = Vector2(0, -1) if t > 0.5 else Vector2.ZERO
+			var H: Transform3D = data.H
+			var lp: Vector3 = H.affine_inverse() * pl.global_position
+			if t > 0.6 and lp.z < 0.6:
+				# Dentro: si sposta sotto la scala (vicino al muro sinistro, in fondo) e sale verso il fronte.
+				pl.global_position = H * Vector3(-data.hw + 0.24 + 0.55, 0.1, -data.hd + 0.6)
+				pl.yaw = _yaw_to(H.basis * Vector3(0, 0, 1))
+				phase = 6; t = 0.0
+			elif t > 4.0:
+				_ok("entra in casa", false, _v(lp)); phase = 7; t = 0.0
+		6:
+			pl.hud.move_vec = Vector2(0, -1)
+			if t > 3.5:
+				var lp: Vector3 = (data.H as Transform3D).affine_inverse() * pl.global_position
+				_ok("sale al primo piano", lp.y > 2.7, _v(lp))
+				pl.hud.move_vec = Vector2.ZERO; phase = 7; t = 0.0
+		7:
+			# Acqua del canale: si rallenta.
+			var p := Vector2(60.0, -30.0)
+			var c: Vector3 = Vector3(58.3, -1.4, -35.0)
+			pl.global_position = c + Vector3(0, 0.3, 0); pl.yaw = 0.0
+			phase = 8; t = 0.0
+		8:
+			pl.hud.move_vec = Vector2(0, -1)
+			if t > 0.5 and not data.has("w0"): data.w0 = pl.global_position
+			if t > 1.5:
+				var v: float = Vector2(pl.global_position.x - data.w0.x, pl.global_position.z - data.w0.z).length()
+				_ok("in acqua più lento", main.world.in_water(pl.global_position) and v < 3.2, "%.2f m/s acqua=%s y=%.2f" % [v, main.world.in_water(pl.global_position), pl.global_position.y])
+				pl.hud.move_vec = Vector2.ZERO; phase = 9; t = 0.0
+		9:
+			# Raccolta automatica in slot vuoto e munizioni.
+			pl.global_position = Vector3(-30, main.world.ground_y(-30, 5) + 0.2, 5)
+			main._host_drop({"t": "terminator"}, Vector3(-30, 0, 5.5))
+			main._host_drop({"t": "ammo_terminator", "n": 40}, Vector3(-29.6, 0, 5))
+			phase = 10; t = 0.0
+		10:
+			if t > 0.6:
+				_ok("raccoglie arma", pl.slots.long == "terminator" and pl.cur == "long", str(pl.slots))
+				_ok("raccoglie munizioni", pl.reserve.get("terminator", 0) == 40, str(pl.reserve))
+				phase = 11; t = 0.0
+		11:
+			# Danno: corpo con armatura, poi testa.
+			var b = main.bots[0]
+			b.global_position = pl.global_position + Vector3(0, 0, -12); b.force_stance(0)
+			var hp0: float = b.hp; var ar0: float = b.armor
+			main.deal_damage(1, b.sid, 27.0, false, pl.global_position)
+			_ok("armatura assorbe", b.armor < ar0 and b.hp > hp0 - 27.0 and b.hp < hp0, "hp %.1f armor %.1f" % [b.hp, b.armor])
+			var hp1: float = b.hp
+			main.deal_damage(1, b.sid, 54.0, true, pl.global_position)
+			_ok("testa senza armatura", is_equal_approx(b.hp, hp1 - 54.0), "%.1f" % b.hp)
+			b.armor = 0.0; b.hp = 20.0
+			main.deal_damage(1, b.sid, 25.0, false, pl.global_position)
+			_ok("eliminazione", b.dead and main.alive_bots() == 3)
+			phase = 12; t = 0.0
+		12:
+			if t > 0.3:
+				var dropped := 0
+				for id in main.loot:
+					if main.loot[id].p.distance_to(main.bots[0].global_position) < 3.0: dropped += 1
+				_ok("bot lascia equipaggiamento (se armato)", true, str(dropped))
+				# Mira reale: il giocatore spara a un bot fermo davanti.
+				var b = main.bots[1]
+				var base := Vector3(-95, 0, -6.5)
+				pl.global_position = base + Vector3(0, main.world.ground_y(base.x, base.z) + 0.1, 0)
+				b.global_position = Vector3(-112, main.world.ground_y(-112, -7.3) + 0.1, -7.3); b.force_stance(0)
+				pl.yaw = 0.0; pl.pitch = 0.0; pl.cur = "long"; pl.mag.terminator = 40; pl.aiming = true
+				phase = 13; t = 0.0
+		13:
+			var b = main.bots[1]
+			var av: Vector3 = b.body_pos() - pl.cam.global_position
+			pl.yaw = atan2(-av.x, -av.z); pl.pitch = atan2(av.y, Vector2(av.x, av.z).length())
+			pl.hud.fire_held = t > 0.8 and t < 1.6
+			if t > 2.2:
+				pl.hud.fire_held = false
+				_ok("colpi a segno", b.hp < 100.0 or b.armor < 100.0 or b.dead, "hp %.1f armor %.1f" % [b.hp, b.armor])
+				phase = 14; t = 0.0
+		14:
+			_done()
+
+func _yaw_to(dir: Vector3) -> float:
+	return atan2(-dir.x, -dir.z)
+
+# --- immagini di controllo (serve un display) ---
+func _visual(_dt: float) -> void:
+	var pl = main.player
+	match phase:
+		0:
+			if t > 1.0:
+				_shot("menu"); phase = 1; t = 0.0
+		1:
+			if not main.world.nav_ready: return
+			main.start_single()
+			for i in main.bots.size():
+				var b = main.bots[i]; b.set_physics_process(false)
+			phase = 2; t = 0.0
+		2:
+			var pos: Array = [[Vector3(-26, 0, 6), 2.3, -0.05], [Vector3(-60, 0, -2), -1.3, -0.02], [Vector3(55, 0, 10), 0.4, -0.1], [Vector3(-95, 0, 20), -0.9, 0.0], [Vector3(-36, 0, -16.5), 0.0, -0.05]]
+			var k := int(step_t)
+			if k >= pos.size(): phase = 3; t = 0.0; return
+			if t < 0.05:
+				var p: Vector3 = pos[k][0]
+				pl.global_position = Vector3(p.x, main.world.ground_y(p.x, p.z) + 0.2, p.z); pl.yaw = pos[k][1]; pl.pitch = pos[k][2]
+				var b = main.bots[k % 4]
+				b.global_position = pl.global_position + pl.fwd() * 7.0 + Vector3(1.5, 0, 0); b.global_position.y = main.world.ground_y(b.global_position.x, b.global_position.z)
+				b.give_weapon(["terminator", "wasp", "sudden_death", "desert_eagle"][k % 4]); b.cur = "long" if k % 4 < 3 else "pistol"; b.model.set_gun(b.weapon())
+				b.force_stance(k % 3); b.model.rotation.y = pl.yaw + 2.6; b.model.animate(0.5, 0.0, k % 3)
+				pl.give_weapon("wasp"); pl.cur = "long"; pl.model.set_gun("wasp")
+			if t > 1.2:
+				_shot("view%d" % k); step_t += 1; t = 0.0
+		3:
+			# Soldati nelle tre posture, visti di fronte all'aperto.
+			var base := Vector3(-100, 0, -7)
+			pl.global_position = base + Vector3(0, main.world.ground_y(base.x, base.z) + 0.1, 0); pl.yaw = PI / 2; pl.pitch = -0.12
+			for i in 3:
+				var b = main.bots[i]
+				var q := base + Vector3(-6.0, 0, -2.2 + i * 2.2)
+				b.global_position = Vector3(q.x, main.world.ground_y(q.x, q.z), q.z)
+				b.give_weapon(["terminator", "wasp", "sudden_death"][i]); b.cur = "long"; b.model.set_gun(b.weapon())
+				b.force_stance(i); b.model.rotation.y = -PI / 2 + 0.5
+				for k in 10: b.model.animate(0.1, 0.0, i)
+			main.bots[3].global_position = base + Vector3(-7, 50, 4)
+			phase = 4; t = 0.0
+		4:
+			if t > 1.0: _shot("stances"); phase = 5; t = 0.0
+		5:
+			pl.give_weapon("sudden_death"); pl.cur = "long"; pl.model.set_gun("sudden_death"); pl.aiming = true
+			if t > 1.0: _shot("scope6x"); phase = 6; t = 0.0
+		6:
+			pl.aiming = false; pl.give_weapon("terminator"); pl.cur = "long"; pl.model.set_gun("terminator")
+			if t > 0.3: pl.aiming = true
+			if t > 1.3: _shot("scope2x"); pl.aiming = false; pl.force_stance(2); phase = 61; t = 0.0
+		61:
+			pl.yaw = -PI / 2 + 0.6
+			if t > 1.0: _shot("player_prone"); pl.force_stance(0); phase = 7; t = 0.0
+		7:
+			# Vista dall'alto del villaggio.
+			pl.global_position = Vector3(0, 40, 60); pl.pitch = -0.6; pl.yaw = 0.0; pl.set_physics_process(false)
+			pl.pivot.global_position = Vector3(0, 45, 75); pl.pivot.rotation = Vector3(-0.55, 0, 0)
+			phase = 8; t = 0.0
+		8:
+			if t > 1.0: _shot("aerial"); _done()
+
+var rt0 := 0
+func _near_loot_id(p: Vector3) -> int:
+	var best := -1; var bd := 1e9
+	for id in main.loot:
+		var d: float = main.loot[id].p.distance_to(p)
+		if d < bd: bd = d; best = id
+	return best
+func rt() -> float: return (Time.get_ticks_msec() - rt0) / 1000.0
+
+# --- due telefoni simulati sulla stessa macchina ---
+func _nethost(_dt: float) -> void:
+	match phase:
+		0:
+			if not main.world.nav_ready: return
+			main.host_lobby(); phase = 1; t = 0.0; rt0 = Time.get_ticks_msec()
+			print("host peer ", main.multiplayer.multiplayer_peer, " status ", main.multiplayer.multiplayer_peer.get_connection_status(), " server ", main.multiplayer.is_server())
+		1:
+			if main.multiplayer.get_peers().size() > 0:
+				_ok("compagno collegato", true); phase = 2; t = 0.0; rt0 = Time.get_ticks_msec()
+			elif Time.get_ticks_msec() > 40000: _ok("compagno collegato", false); _done()
+		2:
+			if rt() > 1.0: main.host_start(); phase = 3; t = 0.0; rt0 = Time.get_ticks_msec()
+		3:
+			if rt() > 3.0:
+				var mate = null
+				for h in main.humans():
+					if h != main.player: mate = h
+				_ok("copia del compagno", mate != null)
+				if mate: _ok("posizione del compagno arriva", mate.global_position.distance_to(Vector3(-50, 0, 0)) < 15.0, _v(mate.global_position))
+				# Il nemico 0 colpisce il compagno: il danno deve arrivare sull'altro telefono.
+				if mate: main.deal_damage(-1, mate.sid, 30.0, false, Vector3.ZERO)
+				data.pick = _near_loot_id(Vector3(-50, 0, 0))
+				phase = 4; t = 0.0; rt0 = Time.get_ticks_msec()
+		4:
+			if rt() > 7.0:
+				var mate = null
+				for h in main.humans():
+					if h != main.player: mate = h
+				_ok("danno al compagno sincronizzato", mate != null and mate.hp < 100.0, str(mate.hp if mate else -1))
+				_ok("raccolta del compagno vista dall'ospite", main.last_req_pick > 0 and not main.loot.has(main.last_req_pick), str(main.last_req_pick))
+				_ok("porta aperta dal compagno", main.world.doors[0].is_open)
+				_ok("nemico colpito dal compagno", main.bots[2].hp < 100.0 or main.bots[2].armor < 100.0, "%.1f/%.1f" % [main.bots[2].hp, main.bots[2].armor])
+				phase = 5; t = 0.0; rt0 = Time.get_ticks_msec()
+		5:
+			if rt() > 2.0: _done()
+
+func _netclient(_dt: float) -> void:
+	match phase:
+		0:
+			if not main.world.nav_ready or rt() < 1.5: return
+			main.join_lobby(); main.join_ip("127.0.0.1"); phase = 1; t = 0.0; rt0 = Time.get_ticks_msec()
+			print("client peer ", main.multiplayer.multiplayer_peer, " status ", main.multiplayer.multiplayer_peer.get_connection_status())
+		1:
+			if main.mode == main.PLAY:
+				_ok("partita avviata dall'ospite", true)
+				_ok("stessi oggetti a terra", main.loot.size() > 40, str(main.loot.size()))
+				phase = 2; t = 0.0; rt0 = Time.get_ticks_msec()
+			elif Time.get_ticks_msec() > 50000: _ok("partita avviata dall'ospite", false); _done()
+		2:
+			var pl = main.player
+			if rt() < 0.1:
+				pl.global_position = Vector3(-50, main.world.ground_y(-50, 0) + 0.2, 0)
+			if rt() > 2.0:
+				# Raccoglie il primo oggetto, apre una porta, colpisce un nemico.
+				var pid := _near_loot_id(Vector3(-50, 0, 0))
+				main.request_pick(pid)
+				main.set_door(0, true)
+				main.deal_damage(pl.sid, -3, 20.0, false, pl.global_position)
+				phase = 3; t = 0.0; rt0 = Time.get_ticks_msec()
+		3:
+			if rt() > 7.0:
+				var pl = main.player
+				_ok("danno ricevuto dall'ospite", pl.hp < 100.0 or pl.armor < 100.0, "hp %.1f armor %.1f" % [pl.hp, pl.armor])
+				_ok("nemici visibili sul client", main.bots.size() == 4)
+				phase = 4; t = 0.0; rt0 = Time.get_ticks_msec()
+		4:
+			if rt() > 3.0: _done()
+

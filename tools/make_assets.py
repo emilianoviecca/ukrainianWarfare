@@ -1,86 +1,214 @@
-import numpy as np, wave, struct, os, sys
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
-out=sys.argv[1]; rng=np.random.default_rng(2022)
-W,H=2048,1463
-def noise(h,w,scales,seed=0):
-    r=np.random.default_rng(seed); a=np.zeros((h,w),float); amp=1; tot=0
-    for s in scales:
-        g=r.random((max(2,h//s)+2,max(2,w//s)+2))
-        im=Image.fromarray((g*255).astype('uint8')).resize((w,h),Image.BICUBIC)
-        a+=np.asarray(im,float)/255*amp; tot+=amp; amp*=.55
-    return a/tot
-n=noise(H,W,[300,120,50,20,8,3],1); n2=noise(H,W,[200,70,25,9],2); fine=noise(H,W,[6,3],3)
-grass=np.stack([.28+.2*n2,.29+.13*n,.16+.07*n],-1)
-snow=np.array([.72,.74,.77])
-m=np.clip((n-.60)*12,0,1)[...,None]
-img=grass*(1-m)+snow*m
-img*= (0.88+.24*fine)[...,None]
-def px(x,z): return (x+350)/700*W,(z+250)/500*H
-conc=Image.new('L',(W,H),0); d=ImageDraw.Draw(conc)
-def rect(dr,x0,z0,x1,z1,fill): dr.rectangle([*px(x0,z0),*px(x1,z1)],fill=fill)
-for r in [(-350,98,350,142),(-350,55,350,73),(-130,-55,130,55),(-210,73,-190,98),(-10,73,10,98),(190,73,210,98),(-340,-12,-130,0),(130,-22,300,-8),(-20,-190,-8,-165)]:
-    rect(d,*r,255)
-cm=np.asarray(conc.filter(ImageFilter.GaussianBlur(.7)),float)[...,None]/255
-base=(.37+.11*n2+.05*fine)[...,None]*np.array([1,1,.97])
-# lastre di cemento
-yy,xx=np.mgrid[0:H,0:W]; jx=(xx*700/W%15)<.35; jz=(yy*500/H%15)<.35
-base=base*(1-.28*(jx|jz))[...,None]
-snowc=np.clip((n-.66)*8,0,1)[...,None]*.8; base=base*(1-snowc)+snow*snowc
-img=img*(1-cm)+base*cm
-pil=Image.fromarray((np.clip(img,0,1)*255).astype('uint8')); d=ImageDraw.Draw(pil,'RGBA')
-Y=(232,228,214,235)
-for x in range(-310,310,28): rect(d,x,119.4,x+15,120.6,Y)
-for sx,xa in((1,-345),(-1,345)):
-    for i in range(8):
-        z=102+i*5.3
-        rect(d,min(xa,xa+sx*22),z,max(xa,xa+sx*22),z+2.8,Y)
-try: f=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',46)
-except: f=ImageFont.load_default()
-for t,x,rot in(("15",-312,270),("33",312,90)):
-    tm=Image.new('RGBA',(120,70),(0,0,0,0)); ImageDraw.Draw(tm).text((14,4),t,font=f,fill=Y); tm=tm.rotate(rot,expand=True)
-    pil.paste(tm,(int(px(x,120)[0]-tm.width/2),int(px(x,120)[1]-tm.height/2)),tm)
-d=ImageDraw.Draw(pil,'RGBA')
-LY=(214,170,40,190)
-for x in range(-348,348,5): rect(d,x,63.7,x+3,64.3,LY)
-# crateri e bruciature
-r=np.random.default_rng(7)
-for i in range(46):
-    x=r.uniform(-340,340); z=r.choice([r.uniform(98,142),r.uniform(-55,73),r.uniform(-240,240)]); s=r.uniform(2,6.5)
-    p=px(x,z); q=s*W/700
-    for k,a in((1.9,55),(1.3,110),(.8,190)):
-        d.ellipse([p[0]-q*k,p[1]-q*k,p[0]+q*k,p[1]+q*k],fill=(22,20,18,a))
-pil=pil.filter(ImageFilter.GaussianBlur(.5)); pil.save(f'{out}/ground.dat',format='PNG',optimize=True)
-pil.resize((512,366),Image.LANCZOS).save(f'{out}/minimap.dat',format='PNG')
-Image.fromarray((noise(256,256,[64,32,16,8,4,2],4)*255).astype('uint8')).save(f'{out}/detail.dat',format='PNG')
-# fumo
-yy,xx=np.mgrid[-1:1:64j,-1:1:64j]; a=np.clip(1-np.sqrt(xx**2+yy**2),0,1)**1.3*(0.55+.9*noise(64,64,[16,8,4],5))
-s=np.zeros((64,64,4),'uint8'); s[...,:3]=255; s[...,3]=(np.clip(a,0,1)*255).astype('uint8'); Image.fromarray(s).save(f'{out}/smoke.dat',format='PNG')
-# icona
-ic=Image.new('RGB',(432,432),(0,87,183)); d=ImageDraw.Draw(ic); d.rectangle([0,216,432,432],fill=(255,215,0))
-pl=[(216,62),(236,110),(238,185),(382,250),(382,278),(238,250),(232,322),(278,356),(278,374),(216,358),(154,374),(154,356),(200,322),(194,250),(50,278),(50,250),(194,185),(196,110)]
-d.polygon(pl,fill=(245,245,240)); d.polygon([(330,226),(344,232),(344,258),(330,254)],fill=(40,40,44)); d.polygon([(102,226),(88,232),(88,258),(102,254)],fill=(40,40,44))
+# Genera texture ripetibili, icona e suoni del gioco. Uso: python3 tools/make_assets.py assets
+import numpy as np, sys
+from PIL import Image, ImageDraw, ImageFilter
+out = sys.argv[1]
+rng = np.random.default_rng(2026)
+N = 512
+
+def fnoise(n=N, beta=1.8, seed=0, lo=2.0, hi=None):
+    """Rumore ripetibile (periodico) con spettro 1/f^beta, normalizzato in 0..1."""
+    r = np.random.default_rng(seed)
+    w = r.normal(size=(n, n))
+    f = np.fft.fft2(w)
+    ky = np.fft.fftfreq(n)[:, None] * n; kx = np.fft.fftfreq(n)[None, :] * n
+    k = np.sqrt(kx ** 2 + ky ** 2); k[0, 0] = 1
+    amp = k ** (-beta / 2)
+    if lo: amp[k < lo] *= (k[k < lo] / lo) ** 2
+    if hi: amp[k > hi] = 0
+    a = np.real(np.fft.ifft2(f * amp))
+    a -= a.min(); a /= a.max()
+    return a
+
+def save_rgb(a, name, size=None):
+    im = Image.fromarray((np.clip(a, 0, 1) * 255).astype('uint8'))
+    if size: im = im.resize((size, size), Image.LANCZOS)
+    im.save(f'{out}/{name}.dat', format='PNG')
+
+def save_rgba(a, name):
+    Image.fromarray((np.clip(a, 0, 1) * 255).astype('uint8'), 'RGBA').save(f'{out}/{name}.dat', format='PNG')
+
+def col(*c): return np.array(c, float) / 255
+
+# --- erba: macchie di colore + fili sottili ---
+n1 = fnoise(beta=2.2, seed=1); n2 = fnoise(beta=1.4, seed=2); n3 = fnoise(beta=0.6, seed=3, lo=60)
+g = col(84, 104, 44) * (1 - n1[..., None]) + col(118, 128, 58) * n1[..., None]
+dry = np.clip((n2 - 0.58) * 5, 0, 1)[..., None]
+g = g * (1 - dry * 0.7) + col(140, 128, 74) * dry * 0.7
+g *= (0.72 + 0.5 * n3)[..., None]
+save_rgb(g, 'grass')
+
+# --- terra battuta dei sentieri ---
+n1 = fnoise(beta=2.0, seed=4); n2 = fnoise(beta=0.7, seed=5, lo=40)
+d = col(112, 92, 66) * (1 - n1[..., None]) + col(146, 124, 92) * n1[..., None]
+pebble = (fnoise(beta=0.2, seed=6, lo=90) > 0.82)[..., None]
+d = d * (0.78 + 0.4 * n2)[..., None]
+d = np.where(pebble, d * 1.18 + 0.03, d)
+save_rgb(d, 'dirt')
+
+# --- fango delle sponde ---
+n1 = fnoise(beta=2.1, seed=7); n2 = fnoise(beta=0.8, seed=8, lo=30)
+m = col(66, 56, 42) * (1 - n1[..., None]) + col(92, 80, 58) * n1[..., None]
+m *= (0.8 + 0.35 * n2)[..., None]
+save_rgb(m, 'mud')
+
+# --- intonaco chiaro (tinto per vertice) ---
+n1 = fnoise(beta=2.3, seed=9); n2 = fnoise(beta=0.5, seed=10, lo=80)
+p = (0.80 + 0.12 * n1 + 0.10 * n2)[..., None] * np.array([1, 0.985, 0.95])
+stain = np.clip((fnoise(beta=2.6, seed=11) - 0.68) * 4, 0, 1)[..., None]
+p = p * (1 - stain * 0.25)
+save_rgb(p, 'plaster')
+
+# --- mattoni ---
+yy, xx = np.mgrid[0:N, 0:N]
+bh, bw = 32, 64
+row = yy // bh; off = (row % 2) * (bw // 2)
+mort = ((yy % bh) < 4) | (((xx + off) % bw) < 4)
+bid = (row * 97 + (xx + off) // bw * 13) % 23
+base = col(150, 74, 52) + (bid[..., None] / 23 - 0.5) * col(40, 22, 14)
+nb = fnoise(beta=0.6, seed=12, lo=60)
+b = base * (0.82 + 0.3 * nb)[..., None]
+b = np.where(mort[..., None], col(170, 162, 150) * (0.8 + 0.2 * nb)[..., None], b)
+save_rgb(b, 'brick')
+
+# --- coppi del tetto: file di tegole con ombra in basso ---
+th, tw = 42, 40
+row = yy // th; off = (row % 2) * (tw // 2)
+u = ((xx + off) % tw) / tw; v = (yy % th) / th
+curve = np.sin(u * np.pi) ** 0.6
+shade = 0.55 + 0.45 * curve * (0.6 + 0.4 * v)
+shade = np.where(v > 0.86, 0.35, shade)
+tid = ((row * 31 + (xx + off) // tw * 7) % 11)[..., None] / 11
+t = (col(150, 62, 38) * (1 - tid) + col(176, 92, 58) * tid) * shade[..., None]
+t *= (0.85 + 0.25 * fnoise(beta=1.2, seed=13))[..., None]
+save_rgb(t, 'roof')
+
+# --- assi di legno (porte, pavimenti, ponti) ---
+pw = 64
+plank = xx // pw
+grain = fnoise(beta=1.0, seed=14, lo=4)
+grain = np.roll(grain, 0, 0)
+stretch = np.array(Image.fromarray((grain * 255).astype('uint8')).resize((N // 8, N), Image.BICUBIC).resize((N, N), Image.BICUBIC), float) / 255
+pid = (plank * 37 % 9)[..., None] / 9
+w = (col(108, 74, 44) * (1 - pid) + col(138, 98, 60) * pid) * (0.75 + 0.45 * stretch)[..., None]
+w = np.where(((xx % pw) < 3)[..., None], w * 0.45, w)
+save_rgb(w, 'wood')
+
+# --- corteccia ---
+bk = np.array(Image.fromarray((fnoise(beta=1.3, seed=15) * 255).astype('uint8')).resize((N // 6, N), Image.BICUBIC).resize((N, N), Image.BICUBIC), float) / 255
+bark = col(70, 58, 46) * (0.55 + 0.75 * bk)[..., None]
+save_rgb(bark, 'bark', 256)
+
+# --- corteccia di betulla ---
+bb = fnoise(beta=1.6, seed=16)
+birch = col(222, 220, 210) * (0.85 + 0.15 * bb)[..., None]
+marks = (np.array(Image.fromarray((fnoise(beta=1.1, seed=17) * 255).astype('uint8')).resize((N, N // 10), Image.BICUBIC).resize((N, N), Image.NEAREST), float) / 255) > 0.72
+birch = np.where(marks[..., None], col(40, 38, 34), birch)
+save_rgb(birch, 'birch', 256)
+
+# --- roccia ---
+r1 = fnoise(beta=2.0, seed=18); r2 = fnoise(beta=0.9, seed=19, lo=20)
+crack = np.abs(fnoise(beta=1.8, seed=20) - 0.5) < 0.012
+rk = col(118, 116, 110) * (0.6 + 0.35 * r1 + 0.25 * r2)[..., None]
+moss = np.clip((fnoise(beta=2.4, seed=21) - 0.6) * 4, 0, 1)[..., None]
+rk = rk * (1 - moss * 0.6) + col(78, 96, 48) * moss * 0.6
+rk = np.where(crack[..., None], rk * 0.5, rk)
+save_rgb(rk, 'rock')
+
+# --- fogliame di conifera (usato senza trasparenza, su coni) ---
+f1 = fnoise(beta=0.9, seed=22, lo=30); f2 = fnoise(beta=2.0, seed=23)
+fol = col(34, 58, 34) * (0.55 + 0.6 * f1 + 0.2 * f2)[..., None]
+save_rgb(fol, 'needles', 256)
+
+# --- ciuffo di foglie con trasparenza (latifoglie) ---
+S = 512
+leaf = np.zeros((S, S, 4))
+im = Image.new('RGBA', (S, S), (0, 0, 0, 0)); dr = ImageDraw.Draw(im)
+r = np.random.default_rng(24)
+for i in range(1700):
+    a = r.uniform(0, 2 * np.pi); rad = S * 0.47 * np.sqrt(r.uniform(0, 1))
+    x = S / 2 + np.cos(a) * rad; y = S / 2 + np.sin(a) * rad * 0.92
+    ln = r.uniform(10, 22); ang = r.uniform(0, np.pi)
+    dx, dy = np.cos(ang) * ln, np.sin(ang) * ln
+    k = r.uniform(0.6, 1.15) * (0.75 + 0.35 * (1 - rad / (S * 0.47)))
+    c = (int(58 * k), int(92 * k), int(38 * k), 255)
+    dr.polygon([(x - dx, y - dy), (x - dy * 0.35, y + dx * 0.35), (x + dx, y + dy), (x + dy * 0.35, y - dx * 0.35)], fill=c)
+im.save(f'{out}/leaves.dat', format='PNG')
+
+# --- ciuffo d'erba con trasparenza ---
+im = Image.new('RGBA', (256, 256), (0, 0, 0, 0)); dr = ImageDraw.Draw(im)
+for i in range(70):
+    x = r.uniform(20, 236); h = r.uniform(90, 240); bend = r.uniform(-40, 40); w = r.uniform(4, 9)
+    k = r.uniform(0.75, 1.2)
+    c = (int(92 * k), int(118 * k), int(48 * k), 255)
+    dr.polygon([(x - w, 256), (x + w, 256), (x + bend, 256 - h)], fill=c)
+im.save(f'{out}/grass_tuft.dat', format='PNG')
+
+# --- dettaglio per l'acqua e il terreno ---
+save_rgb(np.repeat(fnoise(n=256, beta=1.5, seed=25)[..., None], 3, -1), 'detail')
+
+# --- fumo ---
+yy2, xx2 = np.mgrid[-1:1:64j, -1:1:64j]
+a = np.clip(1 - np.sqrt(xx2 ** 2 + yy2 ** 2), 0, 1) ** 1.3 * (0.55 + 0.9 * fnoise(n=64, beta=1.5, seed=26))
+s = np.zeros((64, 64, 4)); s[..., :3] = 1; s[..., 3] = np.clip(a, 0, 1)
+save_rgba(s, 'smoke')
+
+# --- icona dell'app: elmetto e mirino ---
+ic = Image.new('RGB', (432, 432), (46, 54, 40)); d = ImageDraw.Draw(ic)
+d.rectangle([0, 300, 432, 432], fill=(84, 88, 92))
+d.pieslice([96, 110, 336, 350], 180, 360, fill=(214, 206, 180))
+d.rectangle([80, 226, 352, 250], fill=(214, 206, 180))
+d.ellipse([168, 248, 264, 344], outline=(240, 64, 48), width=12)
+d.line([216, 232, 216, 360], fill=(240, 64, 48), width=8); d.line([152, 296, 280, 296], fill=(240, 64, 48), width=8)
 ic.save(f'{out}/../icon.png')
-Image.new('RGB',(432,432),(0,87,183)).save(f'{out}/../icon_bg.png')
-# audio
-SR=22050
-def save(name,x):
-    x=np.clip(x,-1,1); (x*32000).astype('<i2').tofile(f'{out}/{name}.bin')
-def lp(x,a):
-    y=np.zeros_like(x); s=0.
-    for i,v in enumerate(x): s+=a*(v-s); y[i]=s
+Image.new('RGB', (432, 432), (46, 54, 40)).save(f'{out}/../icon_bg.png')
+
+# --- audio (16 bit mono 22050 Hz) ---
+SR = 22050
+def save(name, x):
+    x = np.clip(x, -1, 1); (x * 32000).astype('<i2').tofile(f'{out}/{name}.bin')
+def lp(x, a):
+    y = np.zeros_like(x); s = 0.
+    for i, v in enumerate(x): s += a * (v - s); y[i] = s
     return y
-def shot(dur,decay,tone,lpa,g=1.):
-    t=np.arange(int(SR*dur))/SR; e=np.exp(-t*decay); w=lp(rng.normal(0,1,len(t)),lpa)
-    b=np.sin(2*np.pi*tone*t*np.exp(-t*12))*np.exp(-t*decay*.8)
-    return (w/np.abs(w).max()*.75+b*.55)*e*g
-save('ak',shot(.32,20,130,.42)); save('pistol',shot(.22,30,190,.5,.8)); save('svd',shot(.75,9,80,.3,1.)); save('enemy',shot(.4,14,90,.14,1.))
-t=np.arange(int(SR*1.6))/SR; w=lp(rng.normal(0,1,len(t)),.05); save('boom',(w/np.abs(w).max()*.85+np.sin(2*np.pi*48*t)*.6)*np.exp(-t*3.2))
-def click(fr,dur,g=.5):
-    t=np.arange(int(SR*dur))/SR; return np.sin(2*np.pi*fr*t)*np.exp(-t*90)*g+rng.normal(0,.2,len(t))*np.exp(-t*160)
-save('reload',np.concatenate([click(1500,.1),np.zeros(5500),click(1000,.12),np.zeros(3000),click(1800,.1)]))
-save('hit',click(2600,.07,.5)); save('step',lp(rng.normal(0,.7,1800),.2)*np.exp(-np.arange(1800)/300))
-t=np.arange(int(SR*.26))/SR; save('hurt',np.sin(2*np.pi*(110-120*t)*t)*np.exp(-t*12)*.9+lp(rng.normal(0,.3,len(t)),.3)*np.exp(-t*20))
-t=np.arange(int(SR*.26))/SR; save('pick',np.sin(2*np.pi*(700+900*(t>.09))*t)*np.exp(-t*11)*.45)
-# ambiente e rotore in loop
-L=SR*4; v=lp(rng.normal(0,1,L),.018); v=v/np.abs(v).max()*.6; f=SR//2; v[:f]=v[:f]*np.linspace(0,1,f)+v[-f:]*np.linspace(1,0,f); save('wind',v[:L-f])
-L=SR*2; t=np.arange(L)/SR; pulse=(.5+.5*np.sign(np.sin(2*np.pi*12*t)))*np.exp(-((t*12)%1)*4); v=lp(rng.normal(0,1,L),.1)*pulse; save('rotor',v/np.abs(v).max()*.9)
+def shot(dur, decay, tone, lpa, g=1., tail=0.0):
+    t = np.arange(int(SR * dur)) / SR; e = np.exp(-t * decay); w = lp(rng.normal(0, 1, len(t)), lpa)
+    b = np.sin(2 * np.pi * tone * t * np.exp(-t * 12)) * np.exp(-t * decay * .8)
+    x = (w / np.abs(w).max() * .75 + b * .55) * e * g
+    if tail:
+        echo = np.zeros_like(x); k = int(SR * 0.09); echo[k:] = x[:-k] * tail; x = x + lp(echo, 0.2)
+    return x
+save('sniper', shot(.9, 8, 70, .28, 1., 0.5))
+save('terminator', shot(.36, 17, 105, .36, 1.))
+save('wasp', shot(.22, 26, 170, .5, .75))
+save('deagle', shot(.4, 16, 120, .38, .95, 0.3))
+save('enemy', shot(.4, 14, 90, .14, 1.))
+def click(fr, dur, g=.5):
+    t = np.arange(int(SR * dur)) / SR; return np.sin(2 * np.pi * fr * t) * np.exp(-t * 90) * g + rng.normal(0, .2, len(t)) * np.exp(-t * 160)
+save('reload', np.concatenate([click(1500, .1), np.zeros(5500), click(1000, .12), np.zeros(3000), click(1800, .1)]))
+save('hit', click(2600, .07, .5))
+save('dry', click(3200, .05, .35))
+save('step', lp(rng.normal(0, .7, 1800), .2) * np.exp(-np.arange(1800) / 300))
+t = np.arange(int(SR * .26)) / SR
+save('hurt', np.sin(2 * np.pi * (110 - 120 * t) * t) * np.exp(-t * 12) * .9 + lp(rng.normal(0, .3, len(t)), .3) * np.exp(-t * 20))
+save('pick', np.sin(2 * np.pi * (700 + 900 * (t > .09)) * t) * np.exp(-t * 11) * .45)
+t = np.arange(int(SR * .25)) / SR
+sw = lp(rng.normal(0, 1, len(t)), .35) * np.sin(np.pi * t / .25) ** 2
+save('swish', sw / np.abs(sw).max() * .55)
+t = np.arange(int(SR * .14)) / SR
+save('thud', (lp(rng.normal(0, 1, len(t)), .08) * 4 + np.sin(2 * np.pi * 80 * t)) * np.exp(-t * 30) * .5)
+t = np.arange(int(SR * .7)) / SR
+cr = np.sin(2 * np.pi * (180 + 60 * np.sin(t * 23)) * t) * (0.5 + 0.5 * np.sign(np.sin(2 * np.pi * 31 * t))) * np.exp(-t * 3) * .25
+save('door', cr + lp(rng.normal(0, .3, len(t)), .1) * np.exp(-t * 6))
+t = np.arange(int(SR * .5)) / SR
+save('splash', lp(rng.normal(0, 1, len(t)), .3) * np.exp(-t * 7) * .5)
+L = SR * 4; v = lp(rng.normal(0, 1, L), .018); v = v / np.abs(v).max() * .6; f = SR // 2
+v[:f] = v[:f] * np.linspace(0, 1, f) + v[-f:] * np.linspace(1, 0, f); save('wind', v[:L - f])
+# uccelli lontani in loop
+L = SR * 6; x = np.zeros(L)
+for i in range(9):
+    s0 = rng.integers(0, L - SR); fr = rng.uniform(2500, 4200)
+    for j in range(rng.integers(2, 5)):
+        t = np.arange(int(SR * .09)) / SR; k = s0 + j * int(SR * .13)
+        x[k:k + len(t)] += np.sin(2 * np.pi * (fr + 900 * np.sin(t * 60)) * t) * np.sin(np.pi * t / .09) * .12
+save('birds', x)
+print('ok')

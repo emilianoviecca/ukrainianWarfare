@@ -11,8 +11,9 @@ def camo(w,h,pal,cell,seed):
     a=np.array(pal,dtype='uint8')[g]
     return Image.fromarray(a).resize((w,h),Image.NEAREST)
 def paint(fac):
-    ua=fac=='ua'
-    pal=[(88,98,58),(48,62,36),(120,112,76),(66,52,36)] if ua else [(112,104,74),(70,74,50),(50,44,32),(136,124,92)]
+    ua=fac=='nato'
+    # NATO: mimetica grigia urbana; Russi: mimetica verde boschiva
+    pal=[(128,130,132),(92,94,98),(160,160,158),(62,64,68)] if ua else [(78,98,52),(50,70,38),(104,118,66),(38,48,30)]
     im=src.copy(); d=ImageDraw.Draw(im)
     hair=(44,34,28)
     a=np.array(im); m=(a[...,0]>190)&(a[...,1]<160)&(a[...,1]>100)&(a[...,2]<120)  # capelli e baffi arancio
@@ -24,11 +25,11 @@ def paint(fac):
     skin=(245,208,160)
     for x in (480,768):
         d.rectangle([x,742,x+255,768],fill=skin); d.rectangle([x+64,534,x+127,597],fill=skin)
-        band=(250,206,20) if ua else (238,238,238)
+        band=(40,70,140) if ua else (196,48,40)
         d.rectangle([x,632,x+255,656],fill=band)
         d.rectangle([x,968,x+255,1024],fill=(34,28,24)); d.rectangle([x+64,800,x+127,863],fill=(30,26,22))
         if not ua: d.rectangle([x,885,x+255,905],fill=band)
-    vest=(52,60,40) if ua else (58,56,44)
+    vest=(78,80,84) if ua else (56,70,42)
     dk=tuple(int(c*.72) for c in vest)
     for b in [(106,784,214,928),(330,784,438,928)]: d.rectangle(b,fill=vest)
     d.rectangle([96,700,224,784],fill=vest)
@@ -36,9 +37,9 @@ def paint(fac):
     d.rectangle([350,800,418,890],fill=dk)
     d.polygon([(135,784),(185,784),(160,812)],fill=skin)
     if ua:
-        d.rectangle([168,820,206,832],fill=(0,87,183)); d.rectangle([168,832,206,844],fill=(255,215,0))
+        d.rectangle([166,818,208,846],fill=(20,40,110)); d.polygon([(187,822),(191,830),(200,831),(193,836),(195,844),(187,839),(179,844),(181,836),(174,831),(183,830)],fill=(240,240,240))
     im.resize((512,512),Image.LANCZOS).save(f'{out}/soldier_{fac}.dat',format='PNG',optimize=True)
-paint('ua'); paint('ru')
+paint('nato'); paint('ru')
 
 # --- Icone originali dei comandi (bianche/ottone su fondo trasparente) ---
 S=1024; W=(244,244,236,255); G=(190,190,182,255)

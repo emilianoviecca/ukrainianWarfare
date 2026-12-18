@@ -1,52 +1,57 @@
 extends Control
+# Comandi touch, interfaccia di gioco, menu e sala d'attesa per la partita in Wi-Fi.
 const W := preload("res://scripts/weapons.gd")
-const PLAY_MODE := 1
+const Net := preload("res://scripts/net.gd")
 var main
 var font: Font; var bold: Font
-var move_vec := Vector2.ZERO; var fire_held := false; var look_acc := Vector2.ZERO
+var move_vec := Vector2.ZERO; var fire_held := false; var fire_press := false; var look_acc := Vector2.ZERO
 var joy_touch := -1; var joy_origin := Vector2.ZERO; var joy_pos := Vector2.ZERO
 var look_touch := -1; var fire_touch := -1; var fire2_touch := -1
 var active := false
-var msg := ""; var msg_t := 0.0; var msg2 := ""; var msg2_t := 0.0
+var msg := ""; var msg_t := 0.0
 var hits := []; var pings := []; var hitmark_t := 0.0; var hitmark_head := false; var dmg_flash := 0.0; var kill_t := 0.0
-var map_tex: Texture2D
 var icons := {}
 var buttons := {}
-var menu_box: Control; var end_box: Control; var pause_box: Control
-var btn_diff: Button; var btn_sens: Button
+var menu_box: Control; var end_box: Control; var pause_box: Control; var lobby_box: Control
+var btn_diff: Button; var btn_sens: Button; var btn_qual: Button
+var lobby_msg: Label; var lobby_ip: Label; var lobby_list: VBoxContainer; var lobby_go: Button; var ip_edit: LineEdit; var join_row: Control
+var lobby_host := false; var list_t := 0.0
 const FG := Color(0.97, 0.97, 0.93)
 const DIM := Color(0, 0, 0, 0.42)
 const YEL := Color(1.0, 0.82, 0.12)
-const BLU := Color(0.15, 0.48, 0.92)
+const BLU := Color(0.35, 0.62, 1.0)
 const RED := Color(0.95, 0.20, 0.17)
+const GRN := Color(0.45, 0.85, 0.45)
 
 func build() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	font = ThemeDB.fallback_font
 	var fv := FontVariation.new(); fv.base_font = font; fv.variation_embolden = 0.7; bold = fv
-	var img := Image.new(); img.load_png_from_buffer(FileAccess.get_file_as_bytes("res://assets/minimap.dat")); map_tex = ImageTexture.create_from_image(img)
 	for n in ["fire", "reload", "aim"]:
 		var ii := Image.new(); ii.load_png_from_buffer(FileAccess.get_file_as_bytes("res://assets/icon_%s.dat" % n)); ii.generate_mipmaps()
 		icons[n] = ImageTexture.create_from_image(ii)
 	texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	_build_menu()
 
+# ---------------- stili ----------------
 func _style(col: Color, border := Color(0, 0, 0, 0)) -> StyleBoxFlat:
 	var s := StyleBoxFlat.new(); s.bg_color = col; s.border_color = border; s.set_border_width_all(2 if border.a > 0 else 0); s.set_corner_radius_all(10)
-	s.content_margin_left = 22; s.content_margin_right = 22; s.content_margin_top = 12; s.content_margin_bottom = 12
+	s.content_margin_left = 22; s.content_margin_right = 22; s.content_margin_top = 10; s.content_margin_bottom = 10
 	return s
 
 func _button(text: String, cb: Callable, primary := false) -> Button:
-	var b := Button.new(); b.text = text; b.custom_minimum_size = Vector2(0, 66)
-	b.add_theme_font_size_override("font_size", 25)
+	var b := Button.new(); b.text = text; b.custom_minimum_size = Vector2(0, 60)
+	b.add_theme_font_size_override("font_size", 24)
 	b.add_theme_font_override("font", bold if primary else font)
 	var col := YEL if primary else Color(1, 1, 1, 0.13)
 	var fg := Color(0.06, 0.08, 0.14) if primary else FG
-	b.add_theme_color_override("font_color", fg); b.add_theme_color_override("font_hover_color", fg); b.add_theme_color_override("font_pressed_color", fg); b.add_theme_color_override("font_focus_color", fg)
+	for c in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]: b.add_theme_color_override(c, fg)
+	b.add_theme_color_override("font_disabled_color", Color(fg.r, fg.g, fg.b, 0.4))
 	for st in ["normal", "hover", "focus"]:
 		b.add_theme_stylebox_override(st, _style(col, Color(1, 1, 1, 0.32) if not primary else Color(0, 0, 0, 0)))
 	b.add_theme_stylebox_override("pressed", _style(col.darkened(0.2)))
+	b.add_theme_stylebox_override("disabled", _style(Color(col.r, col.g, col.b, col.a * 0.35)))
 	b.pressed.connect(cb)
 	return b
 
@@ -56,42 +61,48 @@ func _label(text: String, size_f: int, col := FG, is_bold := false) -> Label:
 	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	return l
 
-func _panel_host(left_align: bool) -> VBoxContainer:
+func _panel_host(left_align: bool, width := 660) -> VBoxContainer:
 	var host := PanelContainer.new()
-	var st := _style(Color(0.035, 0.05, 0.075, 0.9)); st.set_corner_radius_all(0); st.content_margin_left = 62; st.content_margin_right = 52; st.content_margin_top = 26; st.content_margin_bottom = 26
+	var st := _style(Color(0.035, 0.05, 0.06, 0.9)); st.set_corner_radius_all(0); st.content_margin_left = 56; st.content_margin_right = 48; st.content_margin_top = 22; st.content_margin_bottom = 22
 	host.add_theme_stylebox_override("panel", st)
 	add_child(host)
 	if left_align:
-		host.set_anchors_and_offsets_preset(Control.PRESET_LEFT_WIDE); host.offset_right = 640
+		host.set_anchors_and_offsets_preset(Control.PRESET_LEFT_WIDE); host.offset_right = width
 	else:
 		host.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	var v := VBoxContainer.new(); v.add_theme_constant_override("separation", 9); host.add_child(v)
+	var v := VBoxContainer.new(); v.add_theme_constant_override("separation", 8); host.add_child(v)
 	if not left_align: v.alignment = BoxContainer.ALIGNMENT_CENTER
 	return v
 
-func _flag_bar() -> Control:
+func _bar() -> Control:
 	var h := HBoxContainer.new(); h.add_theme_constant_override("separation", 0)
-	for c in [BLU, YEL]:
+	for c in [Color(0.5, 0.52, 0.55), Color(0.3, 0.4, 0.22)]:
 		var r := ColorRect.new(); r.color = c; r.custom_minimum_size = Vector2(52, 7); h.add_child(r)
 	return h
 
+# ---------------- menu ----------------
 func _build_menu() -> void:
 	var v := _panel_host(true); menu_box = v.get_parent()
-	v.add_child(_flag_bar())
-	v.add_child(_label("UKRAINIAN WARFARE", 44, FG, true))
-	v.add_child(_label("Hostomel, 24 febbraio 2022 · Aeroporto Antonov", 20, YEL))
-	var desc := _label("Le truppe aviotrasportate russe assaltano l'aeroporto. Sei un difensore ucraino: raccogli armi, resta nella zona sicura ed elimina ogni nemico.", 20)
+	v.add_child(_bar())
+	v.add_child(_label("UKRAINIAN WARFARE", 42, FG, true))
+	v.add_child(_label("Villaggio nel bosco · NATO contro Russia", 20, YEL))
+	var desc := _label("Si parte disarmati: trova armi e munizioni nelle case e nel bosco ed elimina i 4 soldati nemici.", 19)
 	desc.custom_minimum_size = Vector2(520, 0); v.add_child(desc)
 	var gap := Control.new(); gap.size_flags_vertical = Control.SIZE_EXPAND_FILL; v.add_child(gap)
-	btn_diff = _button("", _cycle_diff); v.add_child(btn_diff)
+	var row := HBoxContainer.new(); row.add_theme_constant_override("separation", 8); v.add_child(row)
+	btn_diff = _button("", _cycle_diff); btn_diff.size_flags_horizontal = Control.SIZE_EXPAND_FILL; row.add_child(btn_diff)
+	btn_qual = _button("", func(): main.cycle_quality(); _refresh_menu()); btn_qual.size_flags_horizontal = Control.SIZE_EXPAND_FILL; row.add_child(btn_qual)
 	btn_sens = _button("", _cycle_sens); v.add_child(btn_sens)
-	v.add_child(_button("COMBATTI", func(): main.start_match(), true))
+	v.add_child(_button("GIOCATORE SINGOLO", func(): main.start_single(), true))
+	var row2 := HBoxContainer.new(); row2.add_theme_constant_override("separation", 8); v.add_child(row2)
+	var bh := _button("Crea partita Wi-Fi", func(): main.host_lobby()); bh.size_flags_horizontal = Control.SIZE_EXPAND_FILL; row2.add_child(bh)
+	var bj := _button("Unisciti Wi-Fi", func(): main.join_lobby()); bj.size_flags_horizontal = Control.SIZE_EXPAND_FILL; row2.add_child(bj)
 	_refresh_menu()
 
 func _refresh_menu() -> void:
-	var d: Dictionary = main.DIFF[main.difficulty]
-	btn_diff.text = "Difficoltà: %s · %d nemici" % [d.name, d.bots]
+	btn_diff.text = "Nemici: %s" % main.DIFF[main.difficulty].name
 	btn_sens.text = "Sensibilità visuale: %s" % ["bassa", "media", "alta"][main.sensitivity]
+	btn_qual.text = "Grafica: %s" % ["leggera", "media", "alta"][main.quality]
 
 func _cycle_diff() -> void:
 	main.difficulty = (main.difficulty + 1) % 3; main.save_settings(); _refresh_menu()
@@ -99,44 +110,97 @@ func _cycle_diff() -> void:
 func _cycle_sens() -> void:
 	main.sensitivity = (main.sensitivity + 1) % 3; main.save_settings(); _refresh_menu()
 
+func show_menu() -> void:
+	active = false; _reset_touches()
+	for b in [end_box, pause_box, lobby_box]:
+		if b: b.queue_free()
+	end_box = null; pause_box = null; lobby_box = null
+	menu_box.visible = true; _refresh_menu()
+
+# ---------------- sala d'attesa Wi-Fi ----------------
+func show_lobby(host: bool) -> void:
+	lobby_host = host
+	menu_box.visible = false
+	if lobby_box: lobby_box.queue_free()
+	var v := _panel_host(true, 760); lobby_box = v.get_parent()
+	v.add_child(_bar())
+	v.add_child(_label("PARTITA A DUE · STESSA RETE WI-FI", 32, FG, true))
+	lobby_msg = _label("", 21, YEL); v.add_child(lobby_msg)
+	lobby_ip = _label("", 20); v.add_child(lobby_ip)
+	if host:
+		lobby_msg.text = "In attesa del compagno…"
+		var ip := Net.local_ip()
+		lobby_ip.text = ("Il tuo indirizzo: %s\nIl compagno deve premere «Unisciti Wi-Fi» sul suo telefono." % ip) if ip != "" else "Non risulti collegato a una rete Wi-Fi."
+	else:
+		lobby_msg.text = "Cerco partite sulla rete…"
+		lobby_ip.text = "Se non compare nulla, scrivi l'indirizzo mostrato sul telefono di chi ha creato la partita."
+		lobby_list = VBoxContainer.new(); lobby_list.add_theme_constant_override("separation", 6); v.add_child(lobby_list)
+		join_row = HBoxContainer.new(); join_row.add_theme_constant_override("separation", 8); v.add_child(join_row)
+		ip_edit = LineEdit.new(); ip_edit.placeholder_text = "192.168.1.23"; ip_edit.custom_minimum_size = Vector2(300, 58)
+		ip_edit.add_theme_font_size_override("font_size", 24); ip_edit.virtual_keyboard_type = LineEdit.KEYBOARD_TYPE_NUMBER_DECIMAL
+		join_row.add_child(ip_edit)
+		join_row.add_child(_button("Collegati", func(): if ip_edit.text.strip_edges() != "": main.join_ip(ip_edit.text.strip_edges())))
+	var gap := Control.new(); gap.size_flags_vertical = Control.SIZE_EXPAND_FILL; v.add_child(gap)
+	if host:
+		lobby_go = _button("COMBATTI", func(): main.host_start(), true); lobby_go.disabled = true; v.add_child(lobby_go)
+	v.add_child(_button("Indietro", func(): main.leave_lobby()))
+
+func lobby_message(t: String) -> void:
+	if lobby_msg: lobby_msg.text = t
+	else: message(t, 3.0)
+
+func lobby_ready(ok: bool) -> void:
+	if lobby_go: lobby_go.disabled = not ok
+
+func _refresh_found() -> void:
+	if lobby_list == null or not is_instance_valid(lobby_list): return
+	for c in lobby_list.get_children(): c.queue_free()
+	for ip in main.net.found.keys():
+		lobby_list.add_child(_button("Partita trovata: %s · Entra" % ip, func(): main.join_ip(ip), true))
+
+# ---------------- stati di gioco ----------------
 func set_mode(_m: int) -> void:
 	menu_box.visible = false; active = true; mouse_filter = Control.MOUSE_FILTER_IGNORE
+	for b in [end_box, pause_box, lobby_box]:
+		if b: b.queue_free()
+	end_box = null; pause_box = null; lobby_box = null
+	hits.clear(); pings.clear(); msg_t = 0.0
 
 func show_pause(p: bool) -> void:
 	if pause_box == null:
 		var v := _panel_host(false); pause_box = v.get_parent()
 		var st: StyleBoxFlat = pause_box.get_theme_stylebox("panel").duplicate(); st.bg_color = Color(0.03, 0.04, 0.06, 0.78); st.content_margin_left = 360; st.content_margin_right = 360; pause_box.add_theme_stylebox_override("panel", st)
-		var t := _label("PAUSA", 44, FG, true); t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER; v.add_child(t)
+		var t := _label("PAUSA" if not main.net.online() else "MENU (la partita continua)", 40, FG, true); t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER; v.add_child(t)
 		v.add_child(_button("RIPRENDI", func(): main.toggle_pause(false), true))
-		v.add_child(_button("Ricomincia", func(): main.restart()))
-		v.add_child(_button("Menu principale", func(): main.to_menu()))
+		if not main.coop: v.add_child(_button("Ricomincia", func(): main.restart()))
+		v.add_child(_button("Esci al menu", func(): main.to_menu()))
 	pause_box.visible = p; active = not p
 	_reset_touches()
 
 func _reset_touches() -> void:
-	joy_touch = -1; look_touch = -1; fire_touch = -1; fire2_touch = -1; move_vec = Vector2.ZERO; fire_held = false
+	joy_touch = -1; look_touch = -1; fire_touch = -1; fire2_touch = -1; move_vec = Vector2.ZERO; fire_held = false; fire_press = false
 
-func show_end(win: bool, kills: int, total: int, place: int, t: float) -> void:
+func show_end(win: bool, kills: int, left: int, t: float) -> void:
 	active = false; _reset_touches()
+	if pause_box: pause_box.queue_free(); pause_box = null
 	var v := _panel_host(false); end_box = v.get_parent()
 	var st: StyleBoxFlat = end_box.get_theme_stylebox("panel").duplicate(); st.bg_color = Color(0.02, 0.03, 0.05, 0.72); st.content_margin_left = 300; st.content_margin_right = 300; end_box.add_theme_stylebox_override("panel", st)
-	var flag := CenterContainer.new(); flag.add_child(_flag_bar()); v.add_child(flag)
-	var title := _label("AEROPORTO DIFESO" if win else "SEI CADUTO", 56, YEL if win else FG, true); title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER; v.add_child(title)
-	var sub := "Ultimo in piedi: tutti i nemici sono stati eliminati." if win else "Hai resistito fino al %d° posto su %d." % [place, total + 1]
+	var c := CenterContainer.new(); c.add_child(_bar()); v.add_child(c)
+	var title := _label("VITTORIA" if win else "ELIMINATI", 56, YEL if win else FG, true); title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER; v.add_child(title)
+	var sub := "Tutti i soldati russi sono stati eliminati." if win else ("Restavano %d nemici." % left)
 	var s := _label(sub, 23); s.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER; v.add_child(s)
-	var st2 := _label("Eliminazioni: %d   ·   Tempo: %d:%02d" % [kills, int(t) / 60, int(t) % 60], 23, FG); st2.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER; v.add_child(st2)
+	var st2 := _label("Le tue eliminazioni: %d   ·   Tempo: %d:%02d" % [kills, int(t) / 60, int(t) % 60], 23); st2.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER; v.add_child(st2)
 	var g := Control.new(); g.custom_minimum_size = Vector2(0, 14); v.add_child(g)
-	v.add_child(_button("RIGIOCA", func(): main.restart(), true))
+	if not main.coop or main.multiplayer.is_server():
+		v.add_child(_button("RIGIOCA", func(): main.restart(), true))
+	else:
+		var wl := _label("L'ospite può avviare una nuova partita.", 20, YEL); wl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER; v.add_child(wl)
 	v.add_child(_button("Menu principale", func(): main.to_menu()))
 
 func message(t: String, secs: float) -> void:
 	msg = t; msg_t = secs
-func message2(t: String, secs: float) -> void:
-	msg2 = t; msg2_t = secs
 func add_hit(from: Vector3) -> void:
 	hits.append({"p": from, "t": 1.3}); dmg_flash = min(dmg_flash + 0.45, 1.0)
-func flash_damage(a: float) -> void:
-	dmg_flash = min(dmg_flash + a, 0.8)
 func add_ping(p: Vector3) -> void:
 	for e in pings:
 		if e.p.distance_squared_to(p) < 16.0:
@@ -148,29 +212,38 @@ func kill_note() -> void:
 	kill_t = 1.6
 func take_look() -> Vector2:
 	var v := look_acc; look_acc = Vector2.ZERO; return v
+func take_fire_press() -> bool:
+	var v := fire_press; fire_press = false; return v
 
-# --- layout comandi (coordinate del viewport) ---
+# ---------------- comandi (coordinate dello schermo) ----------------
 func _layout() -> void:
 	var s := get_viewport_rect().size
+	var F := Vector2(s.x - 150, s.y - 165)
 	buttons = {
-		"fire": {"p": Vector2(s.x - 142, s.y - 150), "r": 82.0},
-		"fire2": {"p": Vector2(92, s.y - 322), "r": 50.0},
-		"aim": {"p": Vector2(s.x - 298, s.y - 92), "r": 52.0},
-		"reload": {"p": Vector2(s.x - 298, s.y - 218), "r": 48.0},
-		"crouch": {"p": Vector2(s.x - 76, s.y - 320), "r": 48.0},
-		"heal": {"p": Vector2(s.x - 188, s.y - 342), "r": 48.0},
-		"pause": {"p": Vector2(s.x - 50, 124), "r": 30.0},
+		"fire": {"p": F, "r": 84.0},
+		"fire2": {"p": Vector2(96, s.y - 330), "r": 52.0},
+		"aim": {"p": F + Vector2(-165, 72), "r": 52.0},
+		"reload": {"p": F + Vector2(-172, -72), "r": 46.0},
+		"jump": {"p": F + Vector2(62, -186), "r": 46.0},
+		"crouch": {"p": F + Vector2(-58, -200), "r": 44.0},
+		"prone": {"p": F + Vector2(-178, -200), "r": 44.0},
+		"pause": {"p": Vector2(s.x - 48, 120), "r": 30.0},
 	}
-	var owned: Array = main.player.owned if main.player else ["pistol"]
-	var total_w := 164.0 * owned.size(); var x0 := s.x / 2 - total_w / 2 + 82
-	for i in owned.size():
-		buttons["w_" + owned[i]] = {"p": Vector2(x0 + i * 164.0, s.y - 48), "r": 46.0, "wide": 78.0}
+	var x0 := s.x / 2 - 255.0
+	for i in 3:
+		buttons["s_" + W.SLOTS[i]] = {"p": Vector2(x0 + 85 + i * 170.0, s.y - 46), "r": 40.0, "wide": 80.0}
+	var pl = main.player
+	var y := s.y * 0.5 + 40
+	if pl and pl.near_loot != null and pl.near_loot >= 0 and main.loot.has(pl.near_loot):
+		buttons["pick"] = {"p": Vector2(s.x - 470, y), "r": 30.0, "wide": 130.0}; y += 78
+	if pl and pl.near_door != null:
+		buttons["door"] = {"p": Vector2(s.x - 470, y), "r": 30.0, "wide": 130.0}
 
 func _hit_button(p: Vector2) -> String:
 	for k in buttons:
 		var b = buttons[k]
 		if b.has("wide"):
-			if absf(p.x - b.p.x) < b.wide and absf(p.y - b.p.y) < 40.0: return k
+			if absf(p.x - b.p.x) < b.wide and absf(p.y - b.p.y) < 34.0: return k
 		elif p.distance_to(b.p) < b.r + 12.0:
 			return k
 	return ""
@@ -183,19 +256,28 @@ func _input(event: InputEvent) -> void:
 		_drag(event.index, event.position, event.relative); get_viewport().set_input_as_handled()
 
 func _touch(i: int, p: Vector2, pressed: bool) -> void:
+	var pl = main.player
 	if pressed:
 		_layout()
 		var k := _hit_button(p)
-		match k:
-			"fire": fire_touch = i; fire_held = true; return
-			"fire2": fire2_touch = i; fire_held = true; return
-			"aim": main.player.toggle_aim(); return
-			"reload": main.player.reload(); return
-			"crouch": main.player.toggle_crouch(); return
-			"heal": main.player.heal(); return
-			"pause": main.toggle_pause(true); return
-		if k.begins_with("w_"):
-			main.player.select(k.substr(2)); return
+		if pl and not pl.dead:
+			match k:
+				"fire": fire_touch = i; fire_held = true; fire_press = true; return
+				"fire2": fire2_touch = i; fire_held = true; fire_press = true; return
+				"aim": pl.toggle_aim(); return
+				"reload": pl.reload(); return
+				"jump": pl.jump(); return
+				"crouch": pl.toggle_crouch(); return
+				"prone": pl.toggle_prone(); return
+				"pick":
+					if pl.near_loot != null and pl.near_loot >= 0: main.request_pick(pl.near_loot)
+					return
+				"door":
+					if pl.near_door != null: main.toggle_door(pl.near_door)
+					return
+			if k.begins_with("s_"):
+				pl.select(k.substr(2)); return
+		if k == "pause": main.toggle_pause(true); return
 		if p.x < get_viewport_rect().size.x * 0.42 and joy_touch < 0:
 			joy_touch = i; joy_origin = p; joy_pos = p; move_vec = Vector2.ZERO
 		elif look_touch < 0:
@@ -217,14 +299,19 @@ func _drag(i: int, p: Vector2, rel: Vector2) -> void:
 		look_acc += rel
 
 func _process(dt: float) -> void:
-	msg_t -= dt; msg2_t -= dt; hitmark_t -= dt; kill_t -= dt
+	msg_t -= dt; hitmark_t -= dt; kill_t -= dt
 	dmg_flash = max(dmg_flash - dt * 1.1, 0.0)
 	for arr in [hits, pings]:
 		for j in range(arr.size() - 1, -1, -1):
 			arr[j].t -= dt
 			if arr[j].t <= 0.0: arr.remove_at(j)
+	if lobby_box and not lobby_host:
+		list_t -= dt
+		if list_t <= 0.0:
+			list_t = 1.0; _refresh_found()
 	queue_redraw()
 
+# ---------------- disegno ----------------
 func _txt(p: Vector2, t: String, s: int, c := FG, align := HORIZONTAL_ALIGNMENT_LEFT, w := -1.0, f: Font = null) -> void:
 	var ff: Font = f if f != null else bold
 	draw_string_outline(ff, p, t, align, w, s, 5, Color(0, 0, 0, 0.75))
@@ -234,10 +321,11 @@ func _ctr(p: Vector2, t: String, s: int, c := FG) -> void:
 	_txt(p - Vector2(600, -s * 0.34), t, s, c, HORIZONTAL_ALIGNMENT_CENTER, 1200.0)
 
 func _btn(k: String, label: String, on := false, col := FG) -> void:
+	if not buttons.has(k): return
 	var b = buttons[k]
 	draw_circle(b.p, b.r, Color(YEL.r, YEL.g, YEL.b, 0.55) if on else DIM)
 	draw_arc(b.p, b.r, 0, TAU, 40, Color(1, 1, 1, 0.55), 2.5, true)
-	_ctr(b.p, label, 19 if b.r < 70 else 24, col)
+	_ctr(b.p, label, 16 if label.length() > 5 else 19, col)
 
 func _icon_btn(k: String, ic: String, on: bool, label := "") -> void:
 	var b = buttons[k]
@@ -245,45 +333,64 @@ func _icon_btn(k: String, ic: String, on: bool, label := "") -> void:
 	if on: draw_circle(b.p, b.r, Color(YEL.r, YEL.g, YEL.b, 0.34))
 	var d: float = b.r * 2.0 - 4.0
 	draw_texture_rect(icons[ic], Rect2(b.p - Vector2(d, d) * 0.5, Vector2(d, d)), false, YEL if on and ic == "aim" else Color.WHITE)
-	if label != "": _ctr(b.p, label, 20)
+	if label != "": _ctr(b.p, label, 19)
+
+func _wide_btn(k: String, label: String, col: Color) -> void:
+	if not buttons.has(k): return
+	var b = buttons[k]
+	var r := Rect2(b.p - Vector2(b.wide, 32), Vector2(b.wide * 2, 64))
+	draw_rect(r, Color(0.02, 0.03, 0.04, 0.72)); draw_rect(r, col, false, 3.0)
+	draw_string(bold, r.position + Vector2(0, 41), label, HORIZONTAL_ALIGNMENT_CENTER, r.size.x, 21, col)
 
 func _draw() -> void:
-	if main == null or main.mode == main.MENU or main.player == null: return
+	if main == null or main.mode == main.MENU or main.mode == main.LOBBY or main.player == null: return
 	var s := get_viewport_rect().size
 	_layout()
 	var pl = main.player
-	if pl.scoped() and pl.cam.fov < 25.0: _scope(s)
-	if main.mode == main.PLAY:
+	if pl.scoped() and pl.cam.fov < 40.0: _scope(s, pl)
+	_mates(s, pl)
+	if main.mode == main.PLAY and not pl.dead:
 		_crosshair(s, pl)
 		_controls(s, pl)
+	elif main.mode == main.PLAY:
+		_btn("pause", "II")
 	_status(s, pl)
-	_minimap(s, pl)
+	_minimap(pl)
 	_compass(s, pl)
 	if dmg_flash > 0.0: _vignette(s, Color(0.7, 0.03, 0.02, dmg_flash * 0.45))
 	for h in hits: _hit_arc(s, pl, h)
 	if msg_t > 0.0:
-		_ctr(Vector2(s.x / 2, 150), msg, 25, Color(FG.r, FG.g, FG.b, clampf(msg_t * 2.0, 0, 1)))
-	if msg2_t > 0.0:
-		_ctr(Vector2(s.x / 2, 186), msg2, 20, Color(FG.r, FG.g, FG.b, clampf(msg2_t * 2.0, 0, 1)))
+		_ctr(Vector2(s.x / 2, 150), msg, 24, Color(FG.r, FG.g, FG.b, clampf(msg_t * 2.0, 0, 1)))
 	if kill_t > 0.0:
 		_ctr(Vector2(s.x / 2, s.y * 0.36), "NEMICO ELIMINATO", 26, Color(YEL.r, YEL.g, YEL.b, clampf(kill_t * 2.0, 0, 1)))
 
-func _scope(s: Vector2) -> void:
+func _scope(s: Vector2, pl) -> void:
 	var c := s / 2; var r := s.y * 0.46
-	draw_rect(Rect2(0, 0, c.x - r, s.y), Color.BLACK); draw_rect(Rect2(c.x + r, 0, c.x - r + 2, s.y), Color.BLACK)
-	draw_arc(c, r + 90, 0, TAU, 72, Color.BLACK, 182, false)
-	draw_arc(c, r, 0, TAU, 72, Color(0.2, 0.2, 0.2), 3, true)
+	if pl.zoom() >= 6.0:
+		draw_rect(Rect2(0, 0, c.x - r, s.y), Color.BLACK); draw_rect(Rect2(c.x + r, 0, c.x - r + 2, s.y), Color.BLACK)
+		draw_arc(c, r + 90, 0, TAU, 72, Color.BLACK, 182, false)
+		draw_arc(c, r, 0, TAU, 72, Color(0.2, 0.2, 0.2), 3, true)
+	else:
+		# Mirino olografico 2x: alone scuro ai bordi e anello.
+		var rr := s.y * 0.42
+		draw_arc(c, rr + 260, 0, TAU, 72, Color(0, 0, 0, 0.55), 520, false)
+		draw_arc(c, rr, 0, TAU, 72, Color(0.1, 0.1, 0.1, 0.9), 8, true)
 
 func _crosshair(s: Vector2, pl) -> void:
 	var c := s / 2
 	var col := RED if pl.on_target else Color(1, 1, 1, 0.92)
-	if pl.scoped() and pl.cam.fov < 25.0:
-		draw_line(c - Vector2(s.y * 0.46, 0), c - Vector2(7, 0), Color(0, 0, 0, 0.9), 1.5); draw_line(c + Vector2(7, 0), c + Vector2(s.y * 0.46, 0), Color(0, 0, 0, 0.9), 1.5)
-		draw_line(c + Vector2(0, 7), c + Vector2(0, s.y * 0.46), Color(0, 0, 0, 0.9), 1.5); draw_circle(c, 1.6, col)
+	if pl.scoped() and pl.zoom() >= 6.0:
+		var r := s.y * 0.46
+		draw_line(c - Vector2(r, 0), c - Vector2(7, 0), Color(0, 0, 0, 0.9), 1.5); draw_line(c + Vector2(7, 0), c + Vector2(r, 0), Color(0, 0, 0, 0.9), 1.5)
+		draw_line(c + Vector2(0, 7), c + Vector2(0, r), Color(0, 0, 0, 0.9), 1.5); draw_circle(c, 1.6, col)
+		for i in range(1, 5): draw_line(c + Vector2(-5, 26 * i), c + Vector2(5, 26 * i), Color(0, 0, 0, 0.9), 1.5)
+	elif pl.scoped():
+		draw_arc(c, 9, 0, TAU, 24, Color(1, 0.2, 0.15, 0.95), 2.0, true); draw_circle(c, 2.2, Color(1, 0.2, 0.15))
 	else:
 		var gap := 7.0 if pl.aiming else 12.0 + clampf(pl.speed_now, 0, 6) * 1.5
+		if W.is_melee(pl.weapon()): gap = 5.0
 		for d in [Vector2.LEFT, Vector2.RIGHT, Vector2.UP, Vector2.DOWN]:
-			draw_line(c + d * gap, c + d * (gap + 11), Color(0, 0, 0, 0.5), 4.0); draw_line(c + d * gap, c + d * (gap + 11), col, 2.0)
+			draw_line(c + d * gap, c + d * (gap + 10), Color(0, 0, 0, 0.5), 4.0); draw_line(c + d * gap, c + d * (gap + 10), col, 2.0)
 		draw_circle(c, 1.7, col)
 	if hitmark_t > 0.0:
 		var hc := RED if hitmark_head else FG
@@ -291,91 +398,111 @@ func _crosshair(s: Vector2, pl) -> void:
 			draw_line(c + d * 11, c + d * 22, hc, 3.0)
 
 func _controls(s: Vector2, pl) -> void:
-	# stick sinistro
 	var o: Vector2 = joy_origin if joy_touch >= 0 else Vector2(180, s.y - 160)
 	draw_circle(o, 92, Color(0, 0, 0, 0.22)); draw_arc(o, 92, 0, TAU, 48, Color(1, 1, 1, 0.4), 2.5, true)
 	var k: Vector2 = joy_pos if joy_touch >= 0 else o
 	k = o + (k - o).limit_length(74.0)
 	draw_circle(k, 38, Color(1, 1, 1, 0.42))
-	if pl.was_sprint: draw_arc(o, 92, -PI * 0.75, -PI * 0.25, 18, YEL, 6.0, true)
 	if joy_touch < 0: _txt(o + Vector2(-90, 124), "muoviti", 17, Color(1, 1, 1, 0.75), HORIZONTAL_ALIGNMENT_CENTER, 180.0)
 	_icon_btn("fire", "fire", fire_held)
 	_icon_btn("fire2", "fire", fire_held)
-	_icon_btn("aim", "aim", pl.aiming, "Mira")
+	var aim_lbl := "%dx" % int(pl.zoom()) if not W.is_melee(pl.weapon()) else ""
+	_icon_btn("aim", "aim", pl.aiming, aim_lbl)
 	_icon_btn("reload", "reload", pl.reload_t > 0.0)
-	_btn("crouch", "GIÙ", pl.crouching)
-	_btn("heal", "CURA %d" % pl.medkits, pl.heal_t > 0.0, FG if pl.medkits > 0 else Color(1, 1, 1, 0.4))
+	_btn("jump", "SALTA")
+	_btn("crouch", "GIÙ", pl.stance == 1)
+	_btn("prone", "TERRA", pl.stance == 2)
 	_btn("pause", "II")
-	for kk in pl.owned:
-		var b = buttons["w_" + kk]; var sel: bool = kk == pl.cur
-		var r := Rect2(b.p - Vector2(78, 38), Vector2(156, 76))
+	for i in 3:
+		var slot: String = W.SLOTS[i]
+		var b = buttons["s_" + slot]; var w: String = pl.slots[slot]
+		if slot == "knife" and w == "": w = "fists"
+		var sel: bool = pl.cur == slot
+		var r := Rect2(b.p - Vector2(80, 36), Vector2(160, 72))
 		draw_rect(r, Color(YEL.r, YEL.g, YEL.b, 0.92) if sel else Color(0, 0, 0, 0.5))
-		if not sel: draw_rect(r, Color(1, 1, 1, 0.42), false, 2.0)
-		var tc: Color = Color(0.05, 0.06, 0.1) if sel else FG
-		draw_string(bold, r.position + Vector2(0, 28), W.DATA[kk].name, HORIZONTAL_ALIGNMENT_CENTER, 156, 20, tc)
-		draw_string(bold, r.position + Vector2(0, 61), "%d / %d" % [pl.mag[kk], pl.reserve[kk]], HORIZONTAL_ALIGNMENT_CENTER, 156, 23, tc)
+		if not sel: draw_rect(r, Color(1, 1, 1, 0.42 if w != "" else 0.18), false, 2.0)
+		var tc: Color = Color(0.05, 0.06, 0.1) if sel else (FG if w != "" else Color(1, 1, 1, 0.4))
+		var name_s: String = W.DATA[w].name if w != "" else ["Arma lunga", "Pistola", ""][i]
+		draw_string(bold, r.position + Vector2(0, 27), name_s, HORIZONTAL_ALIGNMENT_CENTER, 160, 18, tc)
+		var sub := ""
+		if w != "" and W.DATA[w].mag > 0: sub = "%d / %d" % [pl.mag.get(w, 0), pl.reserve.get(w, 0)]
+		elif w == "": sub = "vuoto"
+		elif w == "knife": sub = "corpo a corpo"
+		else: sub = "a mani nude"
+		draw_string(bold if w != "" and W.DATA[w].mag > 0 else font, r.position + Vector2(0, 58), sub, HORIZONTAL_ALIGNMENT_CENTER, 160, 20 if w != "" and W.DATA[w].mag > 0 else 15, tc)
+	if buttons.has("pick") and main.loot.has(pl.near_loot):
+		var t: String = main.loot[pl.near_loot].t
+		var slot2: String = W.DATA[t].slot
+		var verb := "SCAMBIA" if pl.slots[slot2] != "" else "RACCOGLI"
+		_wide_btn("pick", "%s: %s" % [verb, W.DATA[t].name], YEL)
+	if buttons.has("door"):
+		_wide_btn("door", "CHIUDI PORTA" if pl.near_door.is_open else "APRI PORTA", FG)
 
 func _status(s: Vector2, pl) -> void:
-	# vita e corazza sopra le armi, al centro
-	var bw := 396.0; var x := s.x / 2 - bw / 2; var y := s.y - 121.0
-	draw_rect(Rect2(x - 2, y - 2, bw + 4, 18), Color(0, 0, 0, 0.6))
+	var bw := 470.0; var x := s.x / 2 - bw / 2; var y := s.y - 112.0
+	draw_rect(Rect2(x - 2, y - 2, bw + 4, 16), Color(0, 0, 0, 0.6))
 	var hp_c := FG if pl.hp > 45 else (YEL if pl.hp > 22 else RED)
-	draw_rect(Rect2(x, y, bw * pl.hp / 100.0, 14), hp_c)
-	if pl.armor > 0.0:
-		draw_rect(Rect2(x - 2, y - 11, bw + 4, 8), Color(0, 0, 0, 0.6))
-		draw_rect(Rect2(x, y - 9.5, bw * pl.armor / 100.0, 5), Color(0.35, 0.68, 1.0))
-	var prog := -1.0; var ptxt := ""
-	if pl.reload_t > 0.0: prog = 1.0 - pl.reload_t / float(pl.w().reload); ptxt = "Ricarica"
-	elif pl.heal_t > 0.0: prog = 1.0 - pl.heal_t / 3.0; ptxt = "Medicazione"
-	if prog >= 0.0:
+	draw_rect(Rect2(x, y, bw * clampf(pl.hp, 0, 100) / 100.0, 12), hp_c)
+	draw_rect(Rect2(x - 2, y - 13, bw + 4, 9), Color(0, 0, 0, 0.6))
+	draw_rect(Rect2(x, y - 11.5, bw * clampf(pl.armor, 0, 100) / 100.0, 6), BLU)
+	_txt(Vector2(x - 118, y + 12), "Vita %d" % int(ceil(pl.hp)), 17, hp_c, HORIZONTAL_ALIGNMENT_RIGHT, 110.0)
+	_txt(Vector2(x + bw + 8, y + 1), "Armatura %d" % int(ceil(pl.armor)), 16, BLU if pl.armor > 0 else Color(1, 1, 1, 0.5))
+	if pl.reload_t > 0.0:
+		var prog: float = 1.0 - pl.reload_t / float(W.DATA[pl.weapon()].reload)
 		var c := s / 2 + Vector2(0, 66)
 		draw_arc(c, 24, -PI / 2, -PI / 2 + TAU * prog, 40, YEL, 6.0, true)
-		_ctr(c + Vector2(0, 46), ptxt, 19)
-	# contatori
-	_txt(Vector2(s.x - 322, 56), "Nemici %d" % main.alive, 30, FG, HORIZONTAL_ALIGNMENT_RIGHT, 250.0)
-	_txt(Vector2(s.x - 322, 86), "Eliminati %d" % main.kills, 21, YEL, HORIZONTAL_ALIGNMENT_RIGHT, 250.0)
-	# stato zona
-	var z: Dictionary = main.zone_info()
-	var ztext := ""
-	if main.z_phase < main.PHASES.size():
-		ztext = ("Zona in chiusura: %ds" if z.shrinking else "Prossima chiusura: %ds") % int(max(z.t, 0.0))
-	var outside: bool = not main.in_zone(pl.global_position)
-	var mp := Rect2(38, 20, 214, 153)
-	_txt(mp.position + Vector2(0, mp.size.y + 25), ztext, 18, RED if outside or z.shrinking else FG, HORIZONTAL_ALIGNMENT_LEFT, 300.0)
+		_ctr(c + Vector2(0, 46), "Ricarica", 19)
+	_txt(Vector2(s.x - 330, 56), "Nemici %d" % main.alive_bots(), 30, FG, HORIZONTAL_ALIGNMENT_RIGHT, 250.0)
+	_txt(Vector2(s.x - 330, 86), "Eliminati %d" % main.kills, 21, YEL, HORIZONTAL_ALIGNMENT_RIGHT, 250.0)
+	var st_names := ["in piedi", "in ginocchio", "a terra"]
+	_txt(Vector2(s.x / 2 - 200, y - 22), st_names[pl.stance] + ("  ·  in acqua" if main.world.in_water(pl.global_position) else ""), 15, Color(1, 1, 1, 0.7), HORIZONTAL_ALIGNMENT_CENTER, 400.0)
+
+func _mates(s: Vector2, pl) -> void:
+	for h in main.humans():
+		if h == pl: continue
+		var p: Vector3 = h.global_position + Vector3(0, 2.15 if h.stance == 0 else (1.6 if h.stance == 1 else 0.9), 0)
+		if pl.cam.is_position_behind(p): continue
+		var q: Vector2 = pl.cam.unproject_position(p)
+		if q.x < 0 or q.y < 0 or q.x > s.x or q.y > s.y: continue
+		var d: float = pl.global_position.distance_to(h.global_position)
+		var col := RED if h.dead else GRN
+		draw_colored_polygon(PackedVector2Array([q + Vector2(-9, -14), q + Vector2(9, -14), q]), col)
+		_txt(q + Vector2(-80, -22), "COMPAGNO %dm" % int(d), 15, col, HORIZONTAL_ALIGNMENT_CENTER, 160.0)
+		if not h.dead:
+			draw_rect(Rect2(q.x - 30, q.y - 50, 60, 5), Color(0, 0, 0, 0.6)); draw_rect(Rect2(q.x - 30, q.y - 50, 60 * h.hp / 100.0, 5), col)
 
 func _w2m(p: Vector2, r: Rect2) -> Vector2:
-	return r.position + Vector2((p.x + 350.0) / 700.0 * r.size.x, (p.y + 250.0) / 500.0 * r.size.y)
+	var H: float = main.world.EDGE
+	return r.position + (p + Vector2(H, H)) / (2 * H) * r.size
 
-func _minimap(_s: Vector2, pl) -> void:
-	var r := Rect2(38, 20, 214, 153)
-	draw_texture_rect(map_tex, r, false, Color(0.82, 0.82, 0.82, 0.95))
-	for m in main.world.mini_rects:
-		var a := _w2m(m.position, r); var b := _w2m(m.end, r)
-		draw_rect(Rect2(a, b - a), Color(0.12, 0.13, 0.15, 0.9))
-	draw_rect(r, Color(1, 1, 1, 0.7), false, 2.0)
-	var k := r.size.x / 700.0
-	var zr: float = main.z_radius * k
-	# Disegno del cerchio ritagliato: limitato alla mappa con punti calcolati a mano
-	_clipped_circle(_w2m(main.z_center, r), zr, r, Color(0.2, 0.75, 1.0), 2.5)
-	if main.z_phase < main.PHASES.size():
-		_clipped_circle(_w2m(main.z_to_c, r), main.z_to_r * k, r, Color(1, 1, 1, 0.95), 1.6)
+func _minimap(pl) -> void:
+	var r := Rect2(30, 18, 190, 190)
+	draw_rect(r, Color(0.16, 0.22, 0.13, 0.85))
+	draw_circle(_w2m(Vector2.ZERO, r), 62.0 / (2 * main.world.EDGE) * r.size.x, Color(0.30, 0.36, 0.22, 0.9))
+	for road in main.world.ROADS:
+		var pts := PackedVector2Array()
+		for q in road: pts.append(_w2m(q, r).clamp(r.position, r.end))
+		draw_polyline(pts, Color(0.62, 0.52, 0.38, 0.95), 3.0, true)
+	for cn in main.world.CANALS:
+		var pts := PackedVector2Array()
+		for q in cn: pts.append(_w2m(q, r).clamp(r.position, r.end))
+		draw_polyline(pts, Color(0.3, 0.55, 0.75, 0.95), 3.5, true)
+	for h in main.world.houses:
+		var poly := PackedVector2Array()
+		for q in h.poly: poly.append(_w2m(q, r))
+		draw_colored_polygon(poly, Color(0.72, 0.42, 0.32) if h.floors > 1 else Color(0.82, 0.62, 0.5))
 	for e in pings:
 		var q := _w2m(Vector2(e.p.x, e.p.z), r)
-		draw_circle(q, 3.2, Color(RED.r, RED.g, RED.b, clampf(e.t, 0, 1)))
-	for l in main.loot:
-		pass
+		if r.has_point(q): draw_circle(q, 3.4, Color(RED.r, RED.g, RED.b, clampf(e.t, 0, 1)))
+	for h in main.humans():
+		if h == pl: continue
+		var q := _w2m(Vector2(h.global_position.x, h.global_position.z), r)
+		draw_circle(q, 5.0, RED if h.dead else GRN); draw_arc(q, 5.0, 0, TAU, 12, Color.BLACK, 1.2, true)
+	draw_rect(r, Color(1, 1, 1, 0.7), false, 2.0)
 	var pp := _w2m(Vector2(pl.global_position.x, pl.global_position.z), r)
 	var d := Vector2(-sin(pl.yaw), -cos(pl.yaw)); var n := Vector2(-d.y, d.x)
 	draw_colored_polygon(PackedVector2Array([pp + d * 9, pp - d * 5 + n * 5.5, pp - d * 5 - n * 5.5]), YEL)
 	draw_polyline(PackedVector2Array([pp + d * 9, pp - d * 5 + n * 5.5, pp - d * 5 - n * 5.5, pp + d * 9]), Color.BLACK, 1.2, true)
-
-func _clipped_circle(c: Vector2, rad: float, r: Rect2, col: Color, w: float) -> void:
-	var prev := Vector2.ZERO; var prev_in := false
-	for i in 73:
-		var a := TAU * i / 72.0; var q := c + Vector2(cos(a), sin(a)) * rad
-		var inn := r.has_point(q)
-		if i > 0 and inn and prev_in: draw_line(prev, q, col, w, true)
-		prev = q; prev_in = inn
 
 func _compass(s: Vector2, pl) -> void:
 	var cx := s.x / 2; var y := 48.0; var hw := 245.0
@@ -392,13 +519,6 @@ func _compass(s: Vector2, pl) -> void:
 		else:
 			draw_line(Vector2(x, y - 2), Vector2(x, y + 5), Color(1, 1, 1, 0.7), 2.0)
 	draw_colored_polygon(PackedVector2Array([Vector2(cx, y + 2), Vector2(cx - 7, y + 15), Vector2(cx + 7, y + 15)]), YEL)
-	# direzione della zona sicura
-	var zp: Vector2 = main.z_to_c
-	var to := Vector2(zp.x - pl.global_position.x, zp.y - pl.global_position.z)
-	if to.length() > main.z_to_r:
-		var b := fposmod(rad_to_deg(atan2(to.x, -to.y)) - head + 180.0, 360.0) - 180.0
-		var bx: float = cx + clampf(b, -60.0, 60.0) / 60.0 * hw
-		draw_circle(Vector2(bx, y + 11), 5.0, Color(0.2, 0.75, 1.0))
 
 func _vignette(s: Vector2, c: Color) -> void:
 	var t := 90.0; var clear := Color(c.r, c.g, c.b, 0.0)
@@ -411,6 +531,6 @@ func _hit_arc(s: Vector2, pl, h) -> void:
 	var to: Vector3 = h.p - pl.global_position
 	var world_a := atan2(to.x, to.z)
 	var rel: float = world_a - (pl.yaw + PI)
-	var c := s / 2; var a: float = -PI / 2 + rel
+	var c := s / 2; var a: float = -PI / 2 - rel
 	var col := Color(RED.r, RED.g, RED.b, clampf(h.t, 0.0, 0.9))
 	draw_arc(c, 152, a - 0.33, a + 0.33, 20, col, 11.0, true)

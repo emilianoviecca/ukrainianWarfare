@@ -1,437 +1,767 @@
 extends Node3D
-# Aeroporto Antonov di Hostomel: pianta semplificata e costruita via codice.
-const Batch := preload("res://scripts/mesh_batch.gd")
-const HALF := Vector2(350.0, 250.0)
-const CELL := 2.5
+# Villaggio di casette circondato da un bosco, con canali, ponti e rocce.
+# Tutto è generato con un seme fisso: i due telefoni costruiscono la stessa identica mappa.
+const Geo := preload("res://scripts/geo.gd")
+const Mats := preload("res://scripts/mats.gd")
+const Door := preload("res://scripts/door.gd")
+const HALF := 130.0
+const EDGE := 124.0 # oltre questo limite non si va
+const WATER_Y := -0.72
+const STEP := 1.625
+const FH := 3.0 # altezza di un piano
+const T := 0.24 # spessore dei muri
+const CANALS := [
+	[Vector2(70, -140), Vector2(63, -85), Vector2(58, -35), Vector2(64, 15), Vector2(61, 70), Vector2(74, 140)],
+	[Vector2(-140, 80), Vector2(-85, 73), Vector2(-25, 81), Vector2(25, 76), Vector2(61, 70)],
+]
+const ROADS := [
+	[Vector2(-140, -8), Vector2(-70, -5), Vector2(0, 0), Vector2(62, 3), Vector2(140, 8)],
+	[Vector2(-9, -140), Vector2(-6, -60), Vector2(0, 0), Vector2(-4, 60), Vector2(-3, 140)],
+]
+# x, z, rotazione (il fronte guarda la strada), larghezza, profondità, piani
+const HOUSES := [
+	[-52, -15, 0.0, 9, 8, 1], [-36, -16, 0.0, 8, 7, 2], [-20, -15, 0.0, 7, 7, 1], [18, -14, 0.0, 9, 8, 2], [36, -15, 0.0, 8, 7, 1],
+	[-48, 14, PI, 8, 8, 2], [-30, 14, PI, 9, 7, 1], [20, 15, PI, 8, 8, 1], [40, 15, PI, 10, 8, 2],
+	[-16, -38, PI / 2, 8, 7, 1], [12, -38, -PI / 2, 8, 8, 2], [-17, 36, PI / 2, 9, 8, 2], [12, 38, -PI / 2, 8, 7, 1],
+	[-31, -41, 0.0, 10, 9, 2], [34, -38, 0.0, 9, 8, 1], [34, 38, PI, 9, 8, 1], [-52, 36, PI / 2, 8, 7, 1],
+]
+const TINTS := [Color(0.96, 0.93, 0.86), Color(0.93, 0.84, 0.64), Color(0.97, 0.90, 0.72), Color(0.92, 0.80, 0.76), Color(0.82, 0.86, 0.88), Color(0.95, 0.95, 0.92), Color(0.86, 0.80, 0.70)]
 
-var batch = Batch.new()
-var trees_batch = Batch.new()
+var geo = Geo.new()
 var body: StaticBody3D
-var astar := AStarGrid2D.new()
+var noise := FastNoiseLite.new()
 var rng := RandomNumberGenerator.new()
-var solids := [] # Rect2 usati per evitare sovrapposizioni
-var mini_rects := []
-var loot_spots: Array[Vector3] = []
-var smoke_spots: Array[Vector3] = []
-var ground_tex: Texture2D
-
-const WALL := Color(0.55, 0.58, 0.60)
-const WALL2 := Color(0.42, 0.46, 0.50)
-const BURNT := Color(0.13, 0.12, 0.115)
-const SOOT := Color(0.24, 0.23, 0.22)
-const CONC := Color(0.50, 0.50, 0.47)
-const SAND := Color(0.56, 0.50, 0.36)
-const OLIVE := Color(0.27, 0.31, 0.19)
-const RUST := Color(0.36, 0.22, 0.14)
+var nav_faces := PackedVector3Array()
+var heights := PackedFloat32Array(); var grid_n := 0
+var doors := []
+var houses := [] # {"c": Vector2, "poly": PackedVector2Array, "floors": int}
+var loot_spots := [] # Vector3
+var spawn_players := []
+var spawn_bots := []
+var patrol_points := []
+var bridges := [] # {"p": Vector2, "dir": Vector2}
+var avoid := [] # [Vector2 centro, raggio] dove non mettere alberi e rocce
+var trunks := [] # [Vector2, raggio] per la copertura del bosco
+var nav_region: NavigationRegion3D
+var nav_ready := false
+var _bake_thread: Thread
 
 func build() -> void:
-	rng.seed = 2402
+	rng.seed = 7311
+	noise.seed = 1946; noise.frequency = 0.011; noise.fractal_octaves = 3
 	body = StaticBody3D.new(); body.collision_layer = 1; body.collision_mask = 0; add_child(body)
-	_init_grid()
-	_ground()
+	_terrain()
+	_water()
 	_bounds()
-	_main_hangar()
-	_small_hangar(170, -80); _small_hangar(258, -80)
-	_tower(-175, 20)
-	_terminal(-258, -48)
-	_warehouses()
-	_tanks()
-	_radar(255, 212)
-	_parked_plane(-78, 8, 0.5); _parked_plane(84, 22, -0.8)
-	_wrecks()
-	_defences()
-	_scatter()
+	_find_bridges()
+	for b in bridges: _bridge(b)
+	for i in HOUSES.size(): _house(i, HOUSES[i])
+	_village_props()
+	_rocks()
 	_forest()
-	# Strutture con griglia Kenney proiettata in coordinate mondo (1 riquadro = 4 m); gli alberi restano in tinta unita.
-	var mat: StandardMaterial3D = Batch.material()
-	mat.albedo_texture = _gray_tex("res://assets/proto_struct.dat")
-	mat.uv1_triplanar = true; mat.uv1_world_triplanar = true; mat.uv1_scale = Vector3.ONE * 0.25
-	mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
-	mat.albedo_color = Color(1.08, 1.08, 1.08)
-	var mi := MeshInstance3D.new(); mi.mesh = batch.build(); mi.material_override = mat; add_child(mi)
-	var mt := MeshInstance3D.new(); mt.mesh = trees_batch.build(); mt.material_override = Batch.material(); add_child(mt)
-	astar.update()
-	_apply_solid_cells()
-	batch = null; trees_batch = null
+	_grass()
+	var mi := MeshInstance3D.new(); mi.mesh = geo.build(Mats.get_mat); add_child(mi)
+	nav_faces.append_array(geo.all_faces())
+	geo = null
+	_spawns()
 
-func _gray_tex(path: String) -> ImageTexture:
-	var img := Image.new(); img.load_png_from_buffer(FileAccess.get_file_as_bytes(path)); img.generate_mipmaps()
-	return ImageTexture.create_from_image(img)
+# ---------------- altezze e distanze ----------------
+static func _dseg(p: Vector2, a: Vector2, b: Vector2) -> float:
+	var ab := b - a
+	var t := clampf((p - a).dot(ab) / ab.length_squared(), 0.0, 1.0)
+	return p.distance_to(a + ab * t)
 
-# --- griglia per i percorsi dei bot ---
-var _blocked := []
-func _init_grid() -> void:
-	astar.region = Rect2i(0, 0, int(HALF.x * 2 / CELL), int(HALF.y * 2 / CELL))
-	astar.cell_size = Vector2(CELL, CELL)
-	astar.diagonal_mode = AStarGrid2D.DIAGONAL_MODE_ONLY_IF_NO_OBSTACLES
-	astar.default_compute_heuristic = AStarGrid2D.HEURISTIC_OCTILE
-	astar.default_estimate_heuristic = AStarGrid2D.HEURISTIC_OCTILE
+static func dist_lines(p: Vector2, lines: Array) -> float:
+	var best := 1e9
+	for l in lines:
+		for i in l.size() - 1:
+			best = minf(best, _dseg(p, l[i], l[i + 1]))
+	return best
 
-func _apply_solid_cells() -> void:
-	for c in _blocked:
-		if astar.is_in_boundsv(c): astar.set_point_solid(c, true)
-	_blocked.clear()
+func canal_dist(p: Vector2) -> float: return dist_lines(p, CANALS)
+func road_dist(p: Vector2) -> float: return dist_lines(p, ROADS)
 
-func cell_of(p: Vector3) -> Vector2i:
-	return Vector2i(clampi(int((p.x + HALF.x) / CELL), 0, astar.region.size.x - 1), clampi(int((p.z + HALF.y) / CELL), 0, astar.region.size.y - 1))
+func base_h(x: float, z: float) -> float:
+	var p := Vector2(x, z)
+	var h := 1.1 + noise.get_noise_2d(x, z) * 2.0
+	h = maxf(h, 0.12)
+	h = lerpf(0.3, h, smoothstep(50.0, 76.0, p.length()))
+	var edge := maxf(absf(x), absf(z))
+	h += smoothstep(112.0, 132.0, edge) * 4.0
+	var cd := canal_dist(p)
+	h = lerpf(0.25, h, smoothstep(6.0, 18.0, cd))
+	if cd < 5.6:
+		var t := clampf((cd - 1.5) / 4.1, 0.0, 1.0)
+		h = lerpf(-1.55, h, t * t * (3.0 - 2.0 * t))
+	return h
 
-func pos_of(c: Vector2i) -> Vector3:
-	return Vector3((c.x + 0.5) * CELL - HALF.x, 0, (c.y + 0.5) * CELL - HALF.y)
+# Altezza del terreno interpolata sulla griglia (uguale a ciò che si vede e si calpesta).
+func ground_y(x: float, z: float) -> float:
+	var fx := clampf((x + HALF) / STEP, 0.0, grid_n - 1.001); var fz := clampf((z + HALF) / STEP, 0.0, grid_n - 1.001)
+	var ix := int(fx); var iz := int(fz); var tx := fx - ix; var tz := fz - iz
+	var h00 := heights[iz * grid_n + ix]; var h10 := heights[iz * grid_n + ix + 1]
+	var h01 := heights[(iz + 1) * grid_n + ix]; var h11 := heights[(iz + 1) * grid_n + ix + 1]
+	# Stessa diagonale dei triangoli della mesh.
+	if tx + tz <= 1.0: return h00 + (h10 - h00) * tx + (h01 - h00) * tz
+	return h11 + (h01 - h11) * (1.0 - tx) + (h10 - h11) * (1.0 - tz)
 
-func nearest_free(c: Vector2i) -> Vector2i:
-	if not astar.is_point_solid(c): return c
-	for r in range(1, 24):
-		for dx in range(-r, r + 1):
-			for dy in [-r, r]:
-				var q := c + Vector2i(dx, dy)
-				if astar.is_in_boundsv(q) and not astar.is_point_solid(q): return q
-				q = c + Vector2i(dy, dx)
-				if astar.is_in_boundsv(q) and not astar.is_point_solid(q): return q
-	return c
+func in_water(p: Vector3) -> bool:
+	return p.y < WATER_Y - 0.15 and canal_dist(Vector2(p.x, p.z)) < 5.6
 
-func is_free(p: Vector3) -> bool:
-	return absf(p.x) < HALF.x - 4 and absf(p.z) < HALF.y - 4 and not astar.is_point_solid(cell_of(p))
+# ---------------- terreno ----------------
+func _terrain() -> void:
+	grid_n = int(HALF * 2.0 / STEP) + 1
+	heights.resize(grid_n * grid_n)
+	var verts := PackedVector3Array(); verts.resize(grid_n * grid_n)
+	var cols := PackedColorArray(); cols.resize(grid_n * grid_n)
+	for iz in grid_n:
+		for ix in grid_n:
+			var x := -HALF + ix * STEP; var z := -HALF + iz * STEP
+			var h := base_h(x, z)
+			heights[iz * grid_n + ix] = h
+			verts[iz * grid_n + ix] = Vector3(x, h, z)
+			var p := Vector2(x, z)
+			var road := 1.0 - smoothstep(1.9, 3.4, road_dist(p))
+			road = maxf(road, 1.0 - smoothstep(8.0, 11.0, p.length()))
+			var mud := 1.0 - smoothstep(4.6, 7.4, canal_dist(p))
+			cols[iz * grid_n + ix] = Color(road, mud, 0)
+	# Le case hanno un'aia di terra battuta davanti alla porta.
+	for hd in HOUSES:
+		var c := Vector2(hd[0], hd[1]); var fwd := Vector2(sin(hd[2]), cos(hd[2]))
+		var yard: Vector2 = c + fwd * (hd[4] * 0.5 + 1.8)
+		for iz in range(int((yard.y - 6 + HALF) / STEP), int((yard.y + 6 + HALF) / STEP) + 1):
+			for ix in range(int((yard.x - 6 + HALF) / STEP), int((yard.x + 6 + HALF) / STEP) + 1):
+				if ix < 0 or iz < 0 or ix >= grid_n or iz >= grid_n: continue
+				var q := Vector2(-HALF + ix * STEP, -HALF + iz * STEP)
+				var k := 0.75 * (1.0 - smoothstep(2.5, 5.5, q.distance_to(yard)))
+				var cc := cols[iz * grid_n + ix]; cc.r = maxf(cc.r, k); cols[iz * grid_n + ix] = cc
+	var norms := PackedVector3Array(); norms.resize(verts.size())
+	for iz in grid_n:
+		for ix in grid_n:
+			var hl := heights[iz * grid_n + maxi(ix - 1, 0)]; var hr := heights[iz * grid_n + mini(ix + 1, grid_n - 1)]
+			var hd := heights[maxi(iz - 1, 0) * grid_n + ix]; var hu := heights[mini(iz + 1, grid_n - 1) * grid_n + ix]
+			norms[iz * grid_n + ix] = Vector3(hl - hr, 2.0 * STEP, hd - hu).normalized()
+	var idx := PackedInt32Array()
+	var faces := PackedVector3Array()
+	for iz in grid_n - 1:
+		for ix in grid_n - 1:
+			var a := iz * grid_n + ix; var b := a + 1; var c := a + grid_n; var d := c + 1
+			# Triangoli in senso orario visti dall'alto (fronte per Godot).
+			idx.append_array([a, b, c, b, d, c])
+			faces.append_array([verts[a], verts[b], verts[c], verts[b], verts[d], verts[c]])
+	var arr := []; arr.resize(Mesh.ARRAY_MAX)
+	arr[Mesh.ARRAY_VERTEX] = verts; arr[Mesh.ARRAY_NORMAL] = norms; arr[Mesh.ARRAY_COLOR] = cols; arr[Mesh.ARRAY_INDEX] = idx
+	var m := ArrayMesh.new(); m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	m.surface_set_material(0, Mats.get_mat("terrain"))
+	var mi := MeshInstance3D.new(); mi.mesh = m; mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF; add_child(mi)
+	var cs := CollisionShape3D.new(); var sh := ConcavePolygonShape3D.new(); sh.set_faces(faces); sh.backface_collision = true; cs.shape = sh; body.add_child(cs)
+	nav_faces.append_array(faces)
 
-func find_path(a: Vector3, b: Vector3) -> PackedVector3Array:
-	var ca := nearest_free(cell_of(a)); var cb := nearest_free(cell_of(b))
-	var res := PackedVector3Array()
-	for pt in astar.get_id_path(ca, cb):
-		res.append(pos_of(pt))
-	return res
-
-func _mark(center: Vector3, size: Vector3, rot: float) -> void:
-	var r := Vector2(size.x, size.z).length() * 0.5 + 1.0
-	var inv := Transform3D(Basis(Vector3.UP, rot), center).affine_inverse()
-	for cx in range(int((center.x - r + HALF.x) / CELL), int((center.x + r + HALF.x) / CELL) + 1):
-		for cy in range(int((center.z - r + HALF.y) / CELL), int((center.z + r + HALF.y) / CELL) + 1):
-			var l := inv * pos_of(Vector2i(cx, cy))
-			if absf(l.x) < size.x * 0.5 + 0.6 and absf(l.z) < size.z * 0.5 + 0.6:
-				_blocked.append(Vector2i(cx, cy))
-
-# --- elementi solidi ---
-func solid(center: Vector3, size: Vector3, col: Color, rot := 0.0, visible_mesh := true, navblock := true) -> void:
-	var s := CollisionShape3D.new(); var b := BoxShape3D.new(); b.size = size; s.shape = b
-	s.transform = Transform3D(Basis(Vector3.UP, rot), center); body.add_child(s)
-	if visible_mesh: batch.at(center, size, col, rot)
-	if navblock and center.y - size.y * 0.5 < 1.9: _mark(center, size, rot)
-	solids.append(Rect2(center.x - size.x * 0.6, center.z - size.z * 0.6, size.x * 1.2, size.z * 1.2))
-
-func solid_cyl(pos: Vector3, r: float, h: float, col: Color, sides := 10, target = null) -> void:
-	var s := CollisionShape3D.new(); var c := CylinderShape3D.new(); c.radius = r; c.height = h
-	s.shape = c; s.position = pos + Vector3.UP * h * 0.5; body.add_child(s)
-	var bt = batch if target == null else target
-	bt.cyl(Transform3D(Basis(), pos), r, r, h, sides, col)
-	_mark(pos, Vector3(r * 2, 1, r * 2), 0.0)
-	solids.append(Rect2(pos.x - r, pos.z - r, r * 2, r * 2))
-
-func free_rect(x: float, z: float, r: float) -> bool:
-	var q := Rect2(x - r, z - r, r * 2, r * 2)
-	for s in solids:
-		if s.intersects(q): return false
-	return true
-
-func _ground() -> void:
-	var img := Image.new(); img.load_png_from_buffer(FileAccess.get_file_as_bytes("res://assets/ground.dat")); img.generate_mipmaps()
-	ground_tex = ImageTexture.create_from_image(img)
-	var det := Image.new(); det.load_png_from_buffer(FileAccess.get_file_as_bytes("res://assets/detail.dat")); det.generate_mipmaps()
-	var sh := Shader.new()
-	sh.code = """shader_type spatial;
-render_mode diffuse_lambert, specular_disabled;
-uniform sampler2D map : source_color, filter_linear_mipmap_anisotropic, repeat_disable;
-uniform sampler2D det : filter_linear_mipmap, repeat_enable;
-uniform sampler2D proto : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform sampler2D proto_lines : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform vec2 half_size;
-varying vec3 wp;
-void vertex(){ wp = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz; }
-void fragment(){
-	vec2 uv = (wp.xz + half_size) / (half_size * 2.0);
-	vec3 far_col = vec3(0.42,0.40,0.28);
-	vec3 c = texture(map, clamp(uv,0.0,1.0)).rgb;
-	float out_d = max(max(-uv.x,uv.x-1.0), max(-uv.y,uv.y-1.0));
-	c = mix(c, far_col, clamp(out_d*40.0,0.0,1.0));
-	float d = texture(det, wp.xz*0.18).r * 0.6 + texture(det, wp.xz*0.9).r * 0.4;
-	float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-	float paved = 1.0 - smoothstep(0.03, 0.09, sat);
-	float grid = texture(proto, wp.xz / 16.0).r;
-	float lines = texture(proto_lines, wp.xz / 8.0).r;
-	ALBEDO = c * (0.72 + 0.56*d) * mix(1.0, (0.86 + 0.26*grid) * lines, paved);
-	ROUGHNESS = 1.0;
-}"""
-	var m := ShaderMaterial.new(); m.shader = sh
-	m.set_shader_parameter("map", ground_tex); m.set_shader_parameter("det", ImageTexture.create_from_image(det)); m.set_shader_parameter("half_size", HALF); m.set_shader_parameter("proto", _gray_tex("res://assets/proto_ground.dat")); m.set_shader_parameter("proto_lines", _gray_tex("res://assets/proto_struct.dat"))
-	var pm := PlaneMesh.new(); pm.size = Vector2(2400, 2400)
-	var g := MeshInstance3D.new(); g.mesh = pm; g.material_override = m; g.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF; add_child(g)
-	var gb := StaticBody3D.new(); gb.collision_layer = 8; gb.collision_mask = 0
-	var cs := CollisionShape3D.new(); cs.shape = WorldBoundaryShape3D.new(); gb.add_child(cs); add_child(gb)
+func _water() -> void:
+	var pm := PlaneMesh.new(); pm.size = Vector2(HALF * 2, HALF * 2); pm.subdivide_depth = 0
+	var mi := MeshInstance3D.new(); mi.mesh = pm; mi.position = Vector3(0, WATER_Y, 0)
+	mi.material_override = Mats.get_mat("water"); mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(mi)
 
 func _bounds() -> void:
-	for d in [[Vector3(0, 5, -HALF.y - 1), Vector3(HALF.x * 2 + 4, 10, 2)], [Vector3(0, 5, HALF.y + 1), Vector3(HALF.x * 2 + 4, 10, 2)], [Vector3(-HALF.x - 1, 5, 0), Vector3(2, 10, HALF.y * 2 + 4)], [Vector3(HALF.x + 1, 5, 0), Vector3(2, 10, HALF.y * 2 + 4)]]:
-		var s := CollisionShape3D.new(); var b := BoxShape3D.new(); b.size = d[1]; s.shape = b; s.position = d[0]; body.add_child(s)
+	for s in [Vector3(1, 0, 0), Vector3(-1, 0, 0), Vector3(0, 0, 1), Vector3(0, 0, -1)]:
+		var cs := CollisionShape3D.new(); var b := BoxShape3D.new()
+		b.size = Vector3(2, 40, EDGE * 2 + 4) if s.x != 0 else Vector3(EDGE * 2 + 4, 40, 2)
+		cs.shape = b; cs.position = s * (EDGE + 1) + Vector3(0, 15, 0); body.add_child(cs)
 
-# --- hangar principale con il relitto dell'An-225 ---
-func _main_hangar() -> void:
-	var cx := 0.0; var cz := -120.0; var w := 136.0; var d := 118.0; var h := 25.0
-	mini_rects.append(Rect2(cx - w / 2, cz - d / 2, w, d))
-	var col_w := WALL
-	# parete di fondo con squarcio
-	solid(Vector3(cx - 40, h / 2, cz - d / 2), Vector3(w - 80, h, 1.2), col_w)
-	solid(Vector3(cx + 43, h / 2, cz - d / 2), Vector3(w - 86, h, 1.2), col_w)
-	solid(Vector3(cx - 3, 3, cz - d / 2), Vector3(10, 6, 1.2), SOOT)
-	# pareti laterali con brecce percorribili
-	for sx in [-1.0, 1.0]:
-		var wx: float = cx + sx * w / 2
-		solid(Vector3(wx, h / 2, cz - 34), Vector3(1.2, h, 50), col_w)
-		solid(Vector3(wx, h / 2, cz + 34), Vector3(1.2, h, 50), col_w)
-		batch.at(Vector3(wx, h - 4, cz), Vector3(1.2, 8, 18), SOOT)
-	# facciata: portale aperto largo 70 m
-	var fz := cz + d / 2
-	solid(Vector3(cx - 53, h / 2, fz), Vector3(30, h, 1.5), WALL2)
-	solid(Vector3(cx + 53, h / 2, fz), Vector3(30, h, 1.5), WALL2)
-	batch.at(Vector3(cx, h - 2.5, fz), Vector3(76, 5, 1.5), WALL2)
-	# tetto a campate, parte crollata
-	for i in 12:
-		for j in 7:
-			var hole := (i in [3, 4, 5, 8] and j in [1, 2, 3, 4]) or (i == 9 and j == 5)
-			var pos := Vector3(cx - w / 2 + (i + 0.5) * w / 12, h + 0.6 + sin(float(j) / 6.0 * PI) * 4.5, cz - d / 2 + (j + 0.5) * d / 7)
-			if hole:
-				if rng.randf() < 0.4: batch.at(pos - Vector3(0, 2.5, 0), Vector3(w / 13, 0.4, 2), SOOT, rng.randf())
-				continue
-			var tone := WALL.darkened(0.15 + rng.randf() * 0.2)
-			batch.at(pos, Vector3(w / 12 + 0.1, 0.5, d / 7 + 0.1), tone)
-	for i in range(1, 12): # travature
-		batch.at(Vector3(cx - w / 2 + i * w / 12, h - 0.5, cz), Vector3(0.8, 1.4, d), RUST.darkened(0.2))
-	for i in range(1, 12, 2): # pilastri
-		for z in [cz - d / 2 + 4, cz + d / 2 - 4]:
-			solid(Vector3(cx - w / 2 + i * w / 12, h / 2, z), Vector3(1.2, h, 1.2), RUST.darkened(0.3))
-	_mriya(Vector3(cx + 2, 0, cz + 12))
-	# macerie
-	for i in 46:
-		var p := Vector3(cx + rng.randf_range(-58, 58), 0.6, cz + rng.randf_range(-50, 50))
-		if not free_rect(p.x, p.z, 2): continue
-		var sz := Vector3(rng.randf_range(1.5, 5), rng.randf_range(0.6, 1.7), rng.randf_range(1.5, 5))
-		solid(p + Vector3.UP * (sz.y / 2 - 0.6), sz, SOOT.lerp(WALL, rng.randf() * 0.6), rng.randf() * TAU)
-	smoke_spots.append(Vector3(cx + 15, 9, cz + 8)); smoke_spots.append(Vector3(cx - 22, 7, cz - 18))
-	for p in [Vector3(-46, 0, -160), Vector3(46, 0, -150), Vector3(-52, 0, -95), Vector3(52, 0, -92), Vector3(-30, 0, -74), Vector3(34, 0, -76)]:
-		loot_spots.append(p)
+# ---------------- elementi solidi ----------------
+func solid(k: String, xf: Transform3D, size: Vector3, col := Color.WHITE, frame := Transform3D.IDENTITY, visible_mesh := true) -> void:
+	var cs := CollisionShape3D.new(); var b := BoxShape3D.new(); b.size = size; cs.shape = b
+	cs.transform = Transform3D(xf.basis.orthonormalized(), xf.origin); body.add_child(cs)
+	if visible_mesh: geo.box(k, xf, size, col, frame)
+	else: _nav_box(xf, size)
 
-func _mriya(o: Vector3) -> void:
-	var r := 4.3; var y := 5.0; var dark := BURNT; var pale := Color(0.52, 0.53, 0.52)
-	var X90 := Basis(Vector3.RIGHT, PI / 2)
-	# fusoliera spezzata in tre tronconi, disposti come un relitto
-	batch.cyl(Transform3D(X90.rotated(Vector3.UP, 0.05), o + Vector3(0, y, -8)), r, r, 30, 12, pale.darkened(0.2), true)
-	batch.cyl(Transform3D(X90.rotated(Vector3.UP, -0.09), o + Vector3(1, y - 0.4, -40)), r, r * 0.55, 30, 12, dark, true)
-	batch.cyl(Transform3D(X90.rotated(Vector3.UP, 0.26).rotated(Vector3.RIGHT, 0.08), o + Vector3(-1, y - 1.8, 24)), r * 0.98, r * 0.5, 15, 12, dark.lerp(pale, 0.35), true)
-	solid(o + Vector3(0, 3.8, 6), Vector3(7.5, 7.6, 30), pale, 0.0, false)
-	solid(o + Vector3(0, 3.8, -25), Vector3(6.5, 7.6, 30), dark, 0.0, false)
-	solid(o + Vector3(1, 3.2, 31), Vector3(7, 6.4, 14), dark, 0.25, false)
-	# ali: una alta e bruciata, l'altra cedutta fino a terra
-	var wing_z := o.z - 5
-	batch.at(Vector3(o.x + 21, 8.6, wing_z), Vector3(38, 0.8, 11), dark.lerp(pale, 0.25), 0.05)
-	var droop := Transform3D(Basis(Vector3.FORWARD, -0.17), Vector3(o.x - 21, 6.0, wing_z))
-	batch.box(droop, Vector3(38, 0.8, 11), dark)
-	solid(Vector3(o.x - 37, 1.5, wing_z), Vector3(8, 3, 9), dark, 0.0, false)
-	for i in 3: # motori
-		var ex := 10.0 + i * 9.0
-		batch.cyl(Transform3D(X90, Vector3(o.x + ex, 6.5, wing_z - 3)), 1.2, 1.2, 5, 8, dark)
-		var ey := 4.2 + (2 - i) * 1.3
-		batch.cyl(Transform3D(X90.rotated(Vector3.FORWARD, 0.2), Vector3(o.x - ex, ey, wing_z - 3)), 1.2, 1.2, 5, 8, BURNT)
-	# coda bideriva
-	var tz := o.z - 46
-	batch.at(Vector3(o.x, 8.4, tz), Vector3(32, 0.6, 6), dark)
-	for s in [-16.0, 16.0]:
-		batch.at(Vector3(o.x + s, 12.5, tz), Vector3(0.6, 9, 6), dark.lerp(Color(0.1, 0.25, 0.45), 0.35))
+func _nav_box(xf: Transform3D, size: Vector3) -> void:
+	var tmp = Geo.new(); tmp.box("x", xf, size); nav_faces.append_array(tmp.all_faces())
 
-func _small_hangar(cx: float, cz: float) -> void:
-	var w := 58.0; var d := 44.0; var h := 13.0
-	mini_rects.append(Rect2(cx - w / 2, cz - d / 2, w, d))
-	solid(Vector3(cx, h / 2, cz - d / 2), Vector3(w, h, 0.8), WALL2)
-	solid(Vector3(cx - w / 2, h / 2, cz), Vector3(0.8, h, d), WALL2)
-	solid(Vector3(cx + w / 2, h / 2, cz), Vector3(0.8, h, d), WALL2)
-	solid(Vector3(cx - 22, h / 2, cz + d / 2), Vector3(14, h, 0.8), WALL2)
-	solid(Vector3(cx + 22, h / 2, cz + d / 2), Vector3(14, h, 0.8), WALL2)
-	batch.at(Vector3(cx, h + 0.3, cz), Vector3(w + 1.5, 0.6, d + 1.5), WALL2.darkened(0.25))
-	for i in 5:
-		var p := Vector3(cx + rng.randf_range(-20, 20), 1.0, cz + rng.randf_range(-14, 10))
-		solid(p, Vector3(rng.randf_range(2, 4), 2, rng.randf_range(2, 4)), Color(0.34, 0.30, 0.20), rng.randf() * 3)
-	loot_spots.append(Vector3(cx - 8, 0, cz + 14)); loot_spots.append(Vector3(cx + 10, 0, cz + 2))
+func deco(k: String, xf: Transform3D, size: Vector3, col := Color.WHITE, frame := Transform3D.IDENTITY) -> void:
+	# Solo grafica, nessuna collisione (cornici, ringhiere sottili, dettagli).
+	var g = Geo.new(); g.box(k, xf, size, col, frame)
+	geo.add_arrays(k, g.surf[k].v, g.surf[k].n, g.surf[k].u, g.surf[k].c)
 
-func _tower(x: float, z: float) -> void:
-	mini_rects.append(Rect2(x - 5, z - 5, 10, 10))
-	solid(Vector3(x, 12, z), Vector3(8, 24, 8), Color(0.62, 0.62, 0.58))
-	batch.at(Vector3(x, 26, z), Vector3(13, 4, 13), Color(0.10, 0.15, 0.20))
-	batch.at(Vector3(x, 28.3, z), Vector3(14, 0.6, 14), CONC)
-	batch.cyl(Transform3D(Basis(), Vector3(x, 28.6, z)), 0.12, 0.05, 8, 5, BURNT)
-	solid(Vector3(x + 11, 2.5, z), Vector3(16, 5, 10), CONC)
-	loot_spots.append(Vector3(x - 8, 0, z + 8))
+# ---------------- ponti ----------------
+static func _seg_x(a: Vector2, b: Vector2, c: Vector2, d: Vector2):
+	var r := b - a; var s := d - c; var den := r.cross(s)
+	if absf(den) < 1e-6: return null
+	var t := (c - a).cross(s) / den; var u := (c - a).cross(r) / den
+	if t >= 0 and t <= 1 and u >= 0 and u <= 1: return a + r * t
+	return null
 
-func _terminal(x: float, z: float) -> void:
-	var w := 72.0; var d := 18.0; var h := 9.0
-	mini_rects.append(Rect2(x - w / 2, z - d / 2, w, d))
-	solid(Vector3(x, h / 2, z), Vector3(w, h, d), Color(0.66, 0.65, 0.60))
-	for row in [2.6, 6.0]:
-		for i in 14:
-			batch.at(Vector3(x - w / 2 + 3 + i * 5.15, row, z + d / 2 + 0.03), Vector3(3.2, 1.8, 0.06), Color(0.08, 0.1, 0.12))
-			batch.at(Vector3(x - w / 2 + 3 + i * 5.15, row, z - d / 2 - 0.03), Vector3(3.2, 1.8, 0.06), Color(0.08, 0.1, 0.12))
-	loot_spots.append(Vector3(x - 12, 0, z + 13)); loot_spots.append(Vector3(x + 22, 0, z - 13))
+func _find_bridges() -> void:
+	for road in ROADS:
+		for i in road.size() - 1:
+			for cn in CANALS:
+				for j in cn.size() - 1:
+					var p = _seg_x(road[i], road[i + 1], cn[j], cn[j + 1])
+					if p != null: bridges.append({"p": p, "dir": (road[i + 1] - road[i]).normalized()})
 
-func _warehouses() -> void:
-	for i in 3:
-		var x := -300.0 + i * 54.0; var z := -150.0
-		mini_rects.append(Rect2(x - 20, z - 11, 40, 22))
-		solid(Vector3(x, 3.5, z), Vector3(40, 7, 22), Color(0.48 + i * 0.03, 0.42, 0.36))
-		batch.at(Vector3(x, 7.4, z), Vector3(41, 0.8, 23), WALL2.darkened(0.3))
-		loot_spots.append(Vector3(x + 22, 0, z + 14))
-	for i in 3:
-		var x := -300.0 + i * 54.0; var z := 18.0 + 0.0 * i
-		if i == 2: continue
-		mini_rects.append(Rect2(x - 15, z - 7, 30, 14))
-		solid(Vector3(x, 3, z + 12), Vector3(30, 6, 14), Color(0.60, 0.56, 0.48))
-
-func _tanks() -> void:
-	for i in 3:
-		var p := Vector3(248.0 + i * 26.0, 0, -168)
-		mini_rects.append(Rect2(p.x - 9, p.z - 9, 18, 18))
-		solid_cyl(p, 9.0, 11.0, Color(0.68, 0.68, 0.64) if i != 1 else BURNT, 14)
-	smoke_spots.append(Vector3(274, 11, -168))
-	loot_spots.append(Vector3(261, 0, -150))
-
-func _radar(x: float, z: float) -> void:
-	mini_rects.append(Rect2(x - 5, z - 5, 10, 10))
-	solid(Vector3(x, 4, z), Vector3(8, 8, 8), CONC)
-	batch.cyl(Transform3D(Basis(), Vector3(x, 8, z)), 4.5, 2.2, 3.5, 12, Color(0.8, 0.8, 0.78))
-	batch.cyl(Transform3D(Basis(), Vector3(x, 11.5, z)), 2.2, 0.1, 1.2, 12, Color(0.8, 0.8, 0.78))
-	loot_spots.append(Vector3(x + 7, 0, z - 6))
-
-func _parked_plane(x: float, z: float, rot: float) -> void:
-	var c := Vector3(x, 0, z); var bs := Basis(Vector3.UP, rot); var X90 := Basis(Vector3.RIGHT, PI / 2)
-	var pale := Color(0.72, 0.73, 0.72); var b2 := Color(0.13, 0.27, 0.46)
-	batch.cyl(Transform3D(bs * X90, c + bs * Vector3(0, 2.7, -11)), 1.8, 1.8, 18, 10, pale)
-	batch.cyl(Transform3D(bs * X90, c + bs * Vector3(0, 2.7, 7)), 1.8, 0.6, 4, 10, b2)
-	batch.cyl(Transform3D(bs * Basis(Vector3.RIGHT, -PI / 2), c + bs * Vector3(0, 2.8, -11)), 1.8, 0.4, 7, 10, pale)
-	batch.box(Transform3D(bs, c + bs * Vector3(0, 4.3, 0)), Vector3(30, 0.4, 4.2), pale)
-	batch.box(Transform3D(bs, c + bs * Vector3(0, 7, -15)), Vector3(0.4, 6, 3.5), b2)
-	batch.box(Transform3D(bs, c + bs * Vector3(0, 3.5, -15.5)), Vector3(11, 0.3, 2.4), pale)
-	for s in [-7.0, 7.0]:
-		batch.cyl(Transform3D(bs * X90, c + bs * Vector3(s, 3.5, -2)), 0.9, 0.9, 5, 8, b2)
-	solid(c + bs * Vector3(0, 1.6, 0), Vector3(3.0, 3.2, 32), pale, rot, false)
-	loot_spots.append(c + bs * Vector3(7, 0, 4))
-
-func _helicopter(p: Vector3, rot: float) -> void:
-	var bs := Basis(Vector3.UP, rot).rotated(Vector3.BACK, 0.22); var X90 := Basis(Vector3.RIGHT, PI / 2)
-	var c := p + Vector3(0, 1.6, 0)
-	batch.box(Transform3D(bs, c), Vector3(2.5, 2.6, 8.0), BURNT)
-	batch.cyl(Transform3D(bs * X90, c + bs * Vector3(0, 0, 4)), 1.2, 0.8, 2, 8, Color(0.16, 0.17, 0.15))
-	batch.box(Transform3D(bs, c + bs * Vector3(0, 0.8, -7.5)), Vector3(0.8, 0.8, 8), Color(0.2, 0.22, 0.17))
-	batch.box(Transform3D(bs, c + bs * Vector3(0, 1.8, -11.4)), Vector3(0.3, 3, 1.1), BURNT)
-	batch.box(Transform3D(bs.rotated(Vector3.UP, 0.5), c + bs * Vector3(0, 1.8, 0)), Vector3(9, 0.1, 0.5), BURNT)
-	batch.box(Transform3D(bs.rotated(Vector3.UP, 2.0), c + bs * Vector3(0, 1.8, 0)), Vector3(7, 0.1, 0.5), BURNT)
-	solid(p + Vector3(0, 1.6, 0), Vector3(3.2, 3.2, 9), BURNT, rot, false)
-	smoke_spots.append(c + Vector3.UP)
-	loot_spots.append(p + Basis(Vector3.UP, rot) * Vector3(5, 0, 2))
-
-# Carri Quaternius: geometria cotta nella mesh statica senza griglia, collisione a scatola.
-func _vehicle(p: Vector3, rot: float, burnt: bool, heavy := false, tilt := 0.0) -> void:
-	var bs := Basis(Vector3.UP, rot).rotated(Basis(Vector3.UP, rot) * Vector3.RIGHT, tilt)
-	var path := "res://assets/models/tank_heavy.bin" if heavy else "res://assets/models/tank.bin"
-	var dim: Vector3 = trees_batch.add_baked(path, Transform3D(bs, p), burnt)
-	var hgt := minf(dim.y, 2.6)
-	solid(p + Vector3(0, hgt * 0.5, 0), Vector3(dim.x * 0.92, hgt, dim.z * 0.72), BURNT, rot, false)
-	if burnt and smoke_spots.size() < 8: smoke_spots.append(p + Vector3.UP * 2.4)
-
-func _truck(p: Vector3, rot: float) -> void:
-	var bs := Basis(Vector3.UP, rot); var g := Color(0.28, 0.32, 0.22)
-	batch.box(Transform3D(bs, p + bs * Vector3(0, 1.8, 1.6)), Vector3(2.4, 2.1, 4.6), g.darkened(0.1))
-	batch.box(Transform3D(bs, p + bs * Vector3(0, 2.0, -2.4)), Vector3(2.3, 2.3, 2.2), g)
-	batch.box(Transform3D(bs, p + bs * Vector3(0, 2.3, -3.54)), Vector3(1.9, 0.8, 0.05), Color(0.08, 0.1, 0.12))
-	for pz in [-2.6, 1.8]:
-		for s in [-1.05, 1.05]:
-			batch.cyl(Transform3D(bs * Basis(Vector3.BACK, PI / 2), p + bs * Vector3(s + 0.15, 0.55, pz)), 0.55, 0.55, 0.3, 8, Color(0.08, 0.08, 0.08))
-	solid(p + Vector3(0, 1.4, 0), Vector3(2.6, 2.8, 7.4), g, rot, false)
-
-func _wrecks() -> void:
-	_helicopter(Vector3(-150, 0, 112), 0.8)
-	_helicopter(Vector3(120, 0, 160), -1.2)
-	_helicopter(Vector3(-40, 0, -210), 2.2)
-	_vehicle(Vector3(-52, 0, 30), 0.4, true)
-	_vehicle(Vector3(40, 0, -30), 2.0, true, true)
-	_vehicle(Vector3(210, 0, 118), 1.3, true, false, 0.06)
-	_vehicle(Vector3(-262, 0, 82), 2.4, true, true)
-	_vehicle(Vector3(-110, 0, 64), 1.5, false)
-	_vehicle(Vector3(95, 0, 150), -0.7, true, false, -0.05)
-	_vehicle(Vector3(-20, 0, 150), 2.9, false, true)
-	_vehicle(Vector3(-200, 0, -30), 0.9, true)
-	_vehicle(Vector3(300, 0, -40), 1.9, false)
-	_truck(Vector3(-280, 0, -6), 1.57)
-	_truck(Vector3(146, 0, -14), 1.3)
-	_truck(Vector3(240, 0, -15), 1.6)
-	_truck(Vector3(-20, 0, 66), 0.5)
-
-func _sandbag_nest(p: Vector3, rot: float) -> void:
+func _bridge(b: Dictionary) -> void:
+	var p: Vector2 = b.p; var dir: Vector2 = b.dir
+	var rot := atan2(dir.x, dir.y) # +Z locale lungo la strada
 	var bs := Basis(Vector3.UP, rot)
-	for seg in [[Vector3(0, 0.55, -3), Vector3(6, 1.1, 1.1), 0.0], [Vector3(-3, 0.55, 0), Vector3(1.1, 1.1, 5), 0.0], [Vector3(3, 0.55, 0), Vector3(1.1, 1.1, 5), 0.0]]:
-		solid(p + bs * seg[0], seg[1], SAND.darkened(rng.randf() * 0.18), rot)
-	loot_spots.append(p)
+	var o := Vector3(p.x, 0, p.y)
+	var L := 15.0; var W := 4.4; var top := 0.42
+	var xf := Transform3D(bs, o)
+	solid("wood", xf * Transform3D(Basis(), Vector3(0, top - 0.15, 0)), Vector3(W, 0.3, L), Color(0.92, 0.88, 0.82), xf)
+	# Rampe alle due estremità.
+	for s in [-1.0, 1.0]:
+		var gy := ground_y(o.x + dir.x * s * (L * 0.5 + 1.6), o.z + dir.y * s * (L * 0.5 + 1.6))
+		var dh := top - gy; var run := 2.2
+		var ang := atan2(dh, run)
+		var rx := Transform3D(Basis(Vector3.RIGHT, ang * s), Vector3(0, gy + dh * 0.5 - 0.14, s * (L * 0.5 + run * 0.5 - 0.05)))
+		solid("wood", xf * rx, Vector3(W, 0.28, sqrt(run * run + dh * dh) + 0.1), Color(0.85, 0.8, 0.74), xf)
+	for sx in [-1.0, 1.0]:
+		for i in 5:
+			var z := -L * 0.5 + 0.4 + i * (L - 0.8) / 4.0
+			deco("wood", xf * Transform3D(Basis(), Vector3(sx * (W * 0.5 - 0.08), top + 0.5, z)), Vector3(0.14, 1.0, 0.14), Color(0.7, 0.62, 0.55), xf)
+			deco("wood", xf * Transform3D(Basis(), Vector3(sx * (W * 0.5 - 0.6), -0.7, z)), Vector3(0.3, 2.4, 0.3), Color(0.55, 0.5, 0.45), xf)
+		solid("wood", xf * Transform3D(Basis(), Vector3(sx * (W * 0.5 - 0.08), top + 0.95, 0)), Vector3(0.12, 0.12, L - 0.4), Color(0.8, 0.72, 0.62), xf)
+		deco("wood", xf * Transform3D(Basis(), Vector3(sx * (W * 0.5 - 0.08), top + 0.5, 0)), Vector3(0.08, 0.1, L - 0.4), Color(0.8, 0.72, 0.62), xf)
+		# Ringhiera solida per i bot: sotto al corrimano c'è una barriera invisibile.
+		solid("wood", xf * Transform3D(Basis(), Vector3(sx * (W * 0.5 - 0.08), top + 0.45, 0)), Vector3(0.06, 0.9, L - 0.4), Color.WHITE, xf, false)
+	avoid.append([p, 9.0])
+	patrol_points.append(Vector3(p.x, top, p.y))
+	loot_spots.append(o + bs * Vector3(1.2, top + 0.05, -L * 0.5 - 4.0) + Vector3(0, ground_y(o.x, o.z) * 0, 0))
 
-func _defences() -> void:
-	for d in [[-200, 42, 0.0], [-30, 42, 3.1], [110, 42, 1.0], [240, 42, 0.4], [-120, -30, 2.0], [120, -35, 4.0], [-300, 60, 0.7], [305, 40, 2.6], [-60, 118, 0.0], [70, 110, 3.1], [-250, 128, 1.5], [270, 134, 4.5], [-205, -100, 1.0], [130, -130, 2.0], [-130, 180, 3.5], [40, 182, 0.0], [190, 195, 1.5]]:
-		_sandbag_nest(Vector3(d[0], 0, d[1]), d[2])
-	# blocchi di cemento lungo la pista, unica copertura allo scoperto
-	for i in 26:
-		var x := -320.0 + i * 25.0 + rng.randf_range(-6, 6)
-		var z := rng.randf_range(92, 148)
-		solid(Vector3(x, 0.75, z), Vector3(rng.randf_range(2.5, 6), 1.5, 1.4), CONC.darkened(rng.randf() * 0.2), rng.randf() * PI)
-	# recinzione a tratti
-	for i in 34:
-		var x := -340.0 + i * 20.5
-		if i % 5 == 0: continue
-		batch.at(Vector3(x, 1.2, 167), Vector3(19.0, 2.4, 0.06), Color(0.3, 0.3, 0.3, 1))
-		solid(Vector3(x - 9.5, 1.3, 167), Vector3(0.2, 2.6, 0.2), RUST.darkened(0.3))
-
-func _scatter() -> void:
-	var made := 0; var tries := 0
-	while made < 70 and tries < 500:
-		tries += 1
-		var p := Vector3(rng.randf_range(-335, 335), 0, rng.randf_range(-235, 235))
-		if not free_rect(p.x, p.z, 4): continue
-		var kind := rng.randi() % 4
-		if kind == 0:
-			var a := rng.randf() * TAU
-			solid(p + Vector3(0, 0.9, 0), Vector3(2.4, 1.8, 2.4), Color(0.28, 0.33, 0.24), a)
-			solid(p + Basis(Vector3.UP, a) * Vector3(2.5, 0.7, 0.3), Vector3(2, 1.4, 2), Color(0.37, 0.31, 0.21), a + 0.3)
-		elif kind == 1:
-			solid(p + Vector3(0, 1.2, 0), Vector3(6.0, 2.4, 2.4), Color(0.16, 0.30, 0.36).darkened(rng.randf() * 0.3), rng.randf() * PI)
-		elif kind == 2:
-			solid(p + Vector3(0, 0.8, 0), Vector3(rng.randf_range(4, 8), 1.6, 1.6), CONC.darkened(rng.randf() * 0.2), rng.randf() * PI)
+# ---------------- case ----------------
+func _house(hi: int, hd: Array) -> void:
+	var c := Vector2(hd[0], hd[1]); var rot: float = hd[2]; var w: float = hd[3]; var d: float = hd[4]; var floors: int = hd[5]
+	var tint: Color = TINTS[hi % TINTS.size()]
+	var bs := Basis(Vector3.UP, rot)
+	# Il pavimento sta appena sopra il punto più alto del terreno sotto la casa.
+	var gmax := -99.0; var gmin := 99.0
+	for sx in [-0.5, 0.0, 0.5]:
+		for sz in [-0.5, 0.0, 0.5]:
+			var q := Vector3(c.x, 0, c.y) + bs * Vector3(w * sx, 0, d * sz)
+			var g := ground_y(q.x, q.z); gmax = maxf(gmax, g); gmin = minf(gmin, g)
+	var fy := gmax + 0.06
+	var H := Transform3D(bs, Vector3(c.x, fy, c.y)) # riferimento della casa: pavimento a y=0, fronte verso +Z
+	var hw := w * 0.5; var hdp := d * 0.5
+	# Basamento in pietra: fa anche da pavimento del piano terra.
+	solid("stone", H * Transform3D(Basis(), Vector3(0, -0.6, 0)), Vector3(w + 0.12, 1.2 + (gmax - gmin), d + 0.12), Color(0.8, 0.78, 0.74), H)
+	deco("floor", H * Transform3D(Basis(), Vector3(0, 0.012, 0)), Vector3(w - 2 * T, 0.02, d - 2 * T), Color(0.95, 0.92, 0.88), H)
+	var door_x := -hw + 2.0
+	var back_x := hw - 1.8
+	var stairs := floors > 1
+	var st_x0 := -hw + T; var st_w := 1.1
+	var st_z0 := -hdp + T + 0.25; var st_run := 4.4
+	var st_z1 := st_z0 + st_run
+	for f in floors:
+		var y0 := f * FH
+		var y1 := y0 + FH
+		var front := []; var back := []; var left := []; var right := []
+		var win := func(cx: float) -> Dictionary: return {"c": cx, "w": 1.1, "b": 0.9, "t": 2.15, "win": true}
+		if f == 0:
+			front.append({"c": door_x, "w": 1.1, "b": 0.0, "t": 2.15, "door": 1})
+			front.append(win.call(hw - 2.0))
+			if w >= 9: front.append(win.call(0.9))
+			back.append({"c": back_x, "w": 1.1, "b": 0.0, "t": 2.15, "door": -1})
+			back.append(win.call(-hw + 2.4))
+			if not stairs: left.append(win.call(0.0))
+			else: left.append(win.call(hdp - 1.0))
+			right.append(win.call(-0.4))
 		else:
-			solid_cyl(p, 0.45, 1.0, Color(0.20, 0.26, 0.20), 7)
-			solid_cyl(p + Vector3(1.1, 0, 0.3), 0.45, 1.0, RUST, 7)
-			loot_spots.append(p + Vector3(0, 0, 2.5))
-		made += 1
+			front.append(win.call(-hw + 2.0)); front.append(win.call(hw - 2.0))
+			back.append(win.call(-hw + 2.4)); back.append(win.call(hw - 2.0))
+			left.append(win.call(0.6)); right.append(win.call(0.0))
+		_wall(H, tint, "x", hdp - T * 0.5, -hw, hw, y0, FH, front, Vector3(0, 0, 1))
+		_wall(H, tint, "x", -hdp + T * 0.5, -hw, hw, y0, FH, back, Vector3(0, 0, -1))
+		_wall(H, tint, "z", -hw + T * 0.5, -hdp + T, hdp - T, y0, FH, left, Vector3(-1, 0, 0))
+		_wall(H, tint, "z", hw - T * 0.5, -hdp + T, hdp - T, y0, FH, right, Vector3(1, 0, 0))
+		# Solaio superiore (soffitto di questo piano / pavimento del successivo).
+		var sy := y1 - 0.1
+		if f < floors - 1:
+			# Buco per la scala lungo il muro sinistro.
+			var hx1 := st_x0 + st_w + 0.05
+			solid("plaster", H * Transform3D(Basis(), Vector3((hx1 + hw - T) * 0.5, sy, 0)), Vector3(hw - T - hx1, 0.2, d - 2 * T), Color(0.9, 0.9, 0.88), H)
+			solid("plaster", H * Transform3D(Basis(), Vector3((st_x0 + hx1) * 0.5, sy, (st_z1 + hdp - T) * 0.5)), Vector3(hx1 - st_x0, 0.2, hdp - T - st_z1), Color(0.9, 0.9, 0.88), H)
+			deco("floor", H * Transform3D(Basis(), Vector3((hx1 + hw - T) * 0.5, y1 + 0.011, 0)), Vector3(hw - T - hx1, 0.02, d - 2 * T), Color(0.9, 0.86, 0.8), H)
+			# Ringhiera lungo il bordo del vano scala.
+			solid("wood", H * Transform3D(Basis(), Vector3(hx1 + 0.03, y1 + 0.5, (st_z0 + st_z1) * 0.5 - 0.3)), Vector3(0.06, 1.0, st_run - 0.6), Color(0.7, 0.6, 0.5), H)
+		else:
+			solid("plaster", H * Transform3D(Basis(), Vector3(0, sy, 0)), Vector3(w, 0.2, d), Color(0.9, 0.9, 0.88), H)
+	if stairs: _stairs(H, st_x0, st_w, st_z0, st_run)
+	_furniture(H, w, d, floors, stairs, st_x0 + st_w)
+	_roof(H, w, d, floors * FH, tint)
+	# Rampette davanti alle porte se il terreno è più basso del pavimento.
+	for dz in [hdp + 0.75, -hdp - 0.75]:
+		var px := door_x if dz > 0 else back_x
+		var q := H * Vector3(px, 0, dz)
+		var dh := fy - ground_y(q.x, q.z)
+		if dh > 0.04:
+			var s := signf(dz)
+			solid("stone", H * Transform3D(Basis(Vector3.RIGHT, -atan2(dh, 1.3) * s), Vector3(px, -dh * 0.5 - 0.05, s * (hdp + 0.65))), Vector3(1.3, 0.12, sqrt(1.69 + dh * dh) + 0.05), Color(0.78, 0.76, 0.72), H)
+	# Dati per minimappa, bot e oggetti.
+	var poly := PackedVector2Array()
+	for k in [Vector3(-hw, 0, -hdp), Vector3(hw, 0, -hdp), Vector3(hw, 0, hdp), Vector3(-hw, 0, hdp)]:
+		var q: Vector3 = H * k; poly.append(Vector2(q.x, q.z))
+	houses.append({"c": c, "poly": poly, "floors": floors, "h": fy})
+	avoid.append([c, Vector2(w, d).length() * 0.5 + 2.5])
+	loot_spots.append(H * Vector3(hw * 0.45, 0.05, -hdp * 0.35))
+	loot_spots.append(H * Vector3(-hw * 0.1, 0.05, hdp * 0.3))
+	if floors > 1:
+		loot_spots.append(H * Vector3(hw * 0.25, FH + 0.05, hdp * 0.3))
+		loot_spots.append(H * Vector3(0.0, FH + 0.05, -hdp * 0.45))
+	patrol_points.append(H * Vector3(door_x, 0.0, hdp + 2.5))
+	patrol_points.append(H * Vector3(0.6, 0.05, 0.2))
 
-func _tree(p: Vector3, target, s: float) -> void:
-	var tint := rng.randf() * 0.12
-	var g := Color(0.13 + tint * 0.3, 0.23 + tint, 0.14 + tint * 0.4)
-	var xf := Transform3D(Basis(), p)
-	target.cyl(xf, 0.3 * s, 0.14 * s, 7 * s, 5, Color(0.25, 0.17, 0.12), false)
-	target.cyl(Transform3D(Basis(), p + Vector3.UP * 4.2 * s), 2.7 * s, 0.7 * s, 4 * s, 7, g, false)
-	target.cyl(Transform3D(Basis(), p + Vector3.UP * 7.2 * s), 1.9 * s, 0.05, 4.6 * s, 7, g.lightened(0.05), false)
+# Muro con aperture. axis "x": muro parallelo all'asse X locale (fronte/retro) a z = fixed.
+func _wall(H: Transform3D, tint: Color, axis: String, fixed: float, from: float, to: float, y0: float, h: float, ops: Array, outn: Vector3) -> void:
+	ops.sort_custom(func(a, b): return a.c < b.c)
+	var cur := from
+	var piece := func(a: float, b: float, ya: float, yb: float) -> void:
+		if b - a < 0.02 or yb - ya < 0.02: return
+		var mid := (a + b) * 0.5; var ym := y0 + (ya + yb) * 0.5
+		var pos := Vector3(mid, ym, fixed) if axis == "x" else Vector3(fixed, ym, mid)
+		var size := Vector3(b - a, yb - ya, T) if axis == "x" else Vector3(T, yb - ya, b - a)
+		solid("plaster", H * Transform3D(Basis(), pos), size, tint, H)
+	for op in ops:
+		var l: float = op.c - op.w * 0.5; var r: float = op.c + op.w * 0.5
+		piece.call(cur, l, 0.0, h)
+		piece.call(l, r, 0.0, op.b)
+		piece.call(l, r, op.t, h)
+		cur = r
+		_frame(H, axis, fixed, op, y0, outn)
+		if op.has("door"): _door(H, axis, fixed, op, y0, outn)
+	piece.call(cur, to, 0.0, h)
+	# Zoccolo e cornice sotto il tetto, per dare spessore.
+	if y0 == 0.0:
+		var pieces := []
+		var cur2 := from
+		for op in ops:
+			if op.b < 0.5:
+				pieces.append([cur2, op.c - op.w * 0.5]); cur2 = op.c + op.w * 0.5
+		pieces.append([cur2, to])
+		for pc in pieces:
+			var m: float = (pc[0] + pc[1]) * 0.5; var ln: float = pc[1] - pc[0]
+			if ln < 0.05: continue
+			var pp := Vector3(m, 0.25, fixed) + outn * (T * 0.5 + 0.02)
+			var ss := Vector3(ln, 0.5, 0.04) if axis == "x" else Vector3(0.04, 0.5, ln)
+			deco("stone", H * Transform3D(Basis(), pp), ss, Color(0.62, 0.6, 0.57), H)
+
+func _frame(H: Transform3D, axis: String, fixed: float, op: Dictionary, y0: float, outn: Vector3) -> void:
+	var fw := 0.08; var depth := T + 0.06
+	var l: float = op.c - op.w * 0.5; var r: float = op.c + op.w * 0.5
+	var col := Color(0.55, 0.42, 0.32) if op.has("door") else Color(0.92, 0.92, 0.9)
+	var parts := [
+		[Vector3(l + fw * 0.5, (op.b + op.t) * 0.5, 0), Vector3(fw, op.t - op.b, depth)],
+		[Vector3(r - fw * 0.5, (op.b + op.t) * 0.5, 0), Vector3(fw, op.t - op.b, depth)],
+		[Vector3(op.c, op.t - fw * 0.5, 0), Vector3(op.w, fw, depth)],
+	]
+	if op.b > 0.0: parts.append([Vector3(op.c, op.b + 0.03, 0), Vector3(op.w + 0.2, 0.06, depth + 0.1)])
+	for pr in parts:
+		var p: Vector3 = pr[0]; var s: Vector3 = pr[1]
+		var pos := Vector3(p.x, y0 + p.y, fixed) if axis == "x" else Vector3(fixed, y0 + p.y, p.x)
+		var size := s if axis == "x" else Vector3(s.z, s.y, s.x)
+		deco("plain", H * Transform3D(Basis(), pos), size, col, H)
+	# Persiane aperte ai lati delle finestre (solo esterno).
+	if op.has("win") and int(op.c * 7.0 + fixed * 3.0) % 3 != 0:
+		var sc := Color(0.30, 0.40, 0.30) if int(fixed * 10) % 2 == 0 else Color(0.45, 0.30, 0.22)
+		for sx in [-1.0, 1.0]:
+			var px: float = op.c + sx * (op.w * 0.5 + 0.3)
+			var pos := Vector3(px, y0 + (op.b + op.t) * 0.5, fixed) + outn * (T * 0.5 + 0.05)
+			var size := Vector3(0.55, op.t - op.b, 0.04) if axis == "x" else Vector3(0.04, op.t - op.b, 0.55)
+			deco("wood", H * Transform3D(Basis(), pos), size, sc, H)
+
+func _door(H: Transform3D, axis: String, fixed: float, op: Dictionary, y0: float, outn: Vector3) -> void:
+	var w: float = op.w - 0.06; var h: float = op.t - 0.04
+	var g = Geo.new()
+	var dcol := Color(0.62, 0.46, 0.34) if doors.size() % 2 == 0 else Color(0.42, 0.48, 0.40)
+	g.box("wood", Transform3D(Basis(), Vector3(w * 0.5, h * 0.5, 0)), Vector3(w - 0.04, h, 0.06), dcol)
+	for yy in [0.45, 1.25]:
+		g.box("wood", Transform3D(Basis(), Vector3(w * 0.5, yy + 0.25, 0)), Vector3(w - 0.3, 0.5, 0.08), dcol.darkened(0.12))
+	g.box("wood", Transform3D(Basis(), Vector3(w - 0.12, 1.0, 0)), Vector3(0.05, 0.05, 0.16), Color(1.6, 1.4, 0.7))
+	var m: ArrayMesh = g.build(Mats.get_mat)
+	var dn := Door.new()
+	# Cardine sul lato sinistro del vano; l'anta si apre verso l'interno.
+	var l: float = op.c - op.w * 0.5 + 0.03
+	var hinge := Vector3(l, y0, fixed) if axis == "x" else Vector3(fixed, y0, l)
+	var local_rot := 0.0 if axis == "x" else -PI / 2
+	var xf := H * Transform3D(Basis(Vector3.UP, local_rot), hinge)
+	add_child(dn)
+	dn.global_transform = xf
+	dn.setup(doors.size(), w, h, m)
+	# Verso di apertura: l'anta deve ruotare dentro la casa (opposto alla normale esterna).
+	var inward: Vector3 = H.basis * (-outn)
+	var test := Basis(Vector3.UP, dn.base_rot + 1.0) * Vector3(w * 0.5, 0, 0)
+	dn.swing = 1.0 if test.dot(inward) > 0.0 else -1.0
+	dn.doorway = H * (Vector3(op.c, y0 + 1.0, fixed) if axis == "x" else Vector3(fixed, y0 + 1.0, op.c))
+	doors.append(dn)
+
+func _stairs(H: Transform3D, x0: float, sw: float, z0: float, run: float) -> void:
+	var n := 15
+	var rise := FH / n; var tread := run / n
+	for i in n:
+		var zc := z0 + tread * (i + 0.5)
+		var top := rise * (i + 1)
+		deco("wood", H * Transform3D(Basis(), Vector3(x0 + sw * 0.5, top - 0.04, zc)), Vector3(sw, 0.08, tread + 0.02), Color(0.8, 0.66, 0.52), H)
+		deco("plain", H * Transform3D(Basis(), Vector3(x0 + sw * 0.5, top * 0.5, zc)), Vector3(sw - 0.02, top - 0.06, tread), Color(0.78, 0.74, 0.7), H)
+	# Collisione: una rampa liscia sotto i gradini.
+	var ang := atan2(FH, run)
+	var len := sqrt(FH * FH + run * run)
+	solid("wood", H * Transform3D(Basis(Vector3.RIGHT, -ang), Vector3(x0 + sw * 0.5, FH * 0.5 - 0.1, z0 + run * 0.5)), Vector3(sw, 0.12, len), Color.WHITE, H, false)
+
+func _furniture(H: Transform3D, w: float, d: float, floors: int, stairs: bool, sx1: float) -> void:
+	var hw := w * 0.5; var hdp := d * 0.5
+	var wc := Color(0.78, 0.66, 0.54)
+	# Tavolo con piano e gambe (collisione solo sul piano, così si spara sotto).
+	var tp := Vector3(hw * 0.2 + 0.4, 0, 0.3)
+	solid("wood", H * Transform3D(Basis(), tp + Vector3(0, 0.76, 0)), Vector3(1.5, 0.06, 0.85), wc, H)
+	for lx in [-0.65, 0.65]:
+		for lz in [-0.35, 0.35]:
+			deco("wood", H * Transform3D(Basis(), tp + Vector3(lx, 0.37, lz)), Vector3(0.07, 0.74, 0.07), wc.darkened(0.2), H)
+	_nav_box(H * Transform3D(Basis(), tp + Vector3(0, 0.4, 0)), Vector3(1.5, 0.8, 0.85))
+	# Credenza contro il muro destro, verso il fronte.
+	solid("wood", H * Transform3D(Basis(), Vector3(hw - T - 0.3, 0.95, hdp - 1.5)), Vector3(0.55, 1.9, 1.2), Color(0.6, 0.45, 0.33), H)
+	if floors > 1:
+		var y := FH
+		# Letto e armadio al piano di sopra.
+		solid("plain", H * Transform3D(Basis(), Vector3(hw - T - 0.65, y + 0.28, -hdp + T + 1.15)), Vector3(1.2, 0.56, 2.1), Color(0.85, 0.82, 0.74), H)
+		deco("wood", H * Transform3D(Basis(), Vector3(hw - T - 0.65, y + 0.55, -hdp + T + 0.08)), Vector3(1.24, 1.1, 0.1), wc.darkened(0.15), H)
+		solid("wood", H * Transform3D(Basis(), Vector3(hw - T - 0.3, y + 1.0, hdp - 1.4)), Vector3(0.55, 2.0, 1.3), Color(0.55, 0.4, 0.3), H)
+	else:
+		solid("plain", H * Transform3D(Basis(), Vector3(-hw + T + 0.65, 0.28, -hdp + T + 1.15)), Vector3(1.2, 0.56, 2.1), Color(0.82, 0.8, 0.72), H)
+
+func _roof(H: Transform3D, w: float, d: float, ytop: float, tint: Color) -> void:
+	var hdp := d * 0.5; var o := 0.45
+	var R := d * 0.36
+	var yt := ytop
+	var slope := R / hdp
+	var run := hdp + o
+	var drop := o * slope
+	var len := sqrt(run * run + (R + drop) * (R + drop))
+	var ang := atan2(R + drop, run)
+	for s in [-1.0, 1.0]:
+		var mid_z: float = s * (hdp + o) * 0.5
+		var mid_y := yt + (R - drop) * 0.5 + 0.08
+		var xf := H * Transform3D(Basis(Vector3.RIGHT, ang * s), Vector3(0, mid_y, mid_z))
+		solid("roof", xf, Vector3(w + 2 * o, 0.14, len), Color(1, 1, 1), xf)
+	deco("roof", H * Transform3D(Basis(), Vector3(0, yt + R + 0.12, 0)), Vector3(w + 2 * o, 0.12, 0.3), Color(0.8, 0.8, 0.8))
+	# Timpani: triangoli pieni ai due lati.
+	for sx in [-1.0, 1.0]:
+		var x: float = sx * w * 0.5
+		var a := H * Vector3(x, yt, -hdp); var b := H * Vector3(x, yt, hdp); var c := H * Vector3(x, yt + R, 0)
+		var nor := (H.basis * Vector3(sx, 0, 0)).normalized()
+		var g = geo
+		g.tri("plaster", a, b, c, Vector2(-hdp, 0), Vector2(hdp, 0), Vector2(0, -R), nor, tint)
+		g.tri("plaster", a, b, c, Vector2(-hdp, 0), Vector2(hdp, 0), Vector2(0, -R), -nor, tint)
+	# Comignolo.
+	solid("brick", H * Transform3D(Basis(), Vector3(w * 0.25, yt + R * 0.75, -0.6)), Vector3(0.6, R * 1.3, 0.6), Color.WHITE, H)
+
+# ---------------- arredo del villaggio ----------------
+func _village_props() -> void:
+	# Pozzo in piazza.
+	var wp := Vector3(7.5, ground_y(7.5, 7.5), 7.5)
+	geo.cyl("stone", Transform3D(Basis(), wp), 1.1, 1.1, 0.9, 12, Color(0.85, 0.83, 0.8))
+	_cyl_col(wp + Vector3(0, 0.45, 0), 1.1, 0.9)
+	for s in [-1.0, 1.0]:
+		deco("wood", Transform3D(Basis(), wp + Vector3(s * 0.95, 1.4, 0)), Vector3(0.12, 1.1, 0.12), Color(0.6, 0.5, 0.4))
+	deco("roof", Transform3D(Basis(Vector3.RIGHT, 0.5), wp + Vector3(0, 2.1, -0.4)), Vector3(2.4, 0.08, 1.1), Color.WHITE)
+	deco("roof", Transform3D(Basis(Vector3.RIGHT, -0.5), wp + Vector3(0, 2.1, 0.4)), Vector3(2.4, 0.08, 1.1), Color.WHITE)
+	avoid.append([Vector2(7.5, 7.5), 3.0])
+	# Recinti, cataste, balle di fieno e casse vicino alle case: ripari per lo scontro.
+	for i in HOUSES.size():
+		var hd: Array = HOUSES[i]
+		var c := Vector2(hd[0], hd[1]); var bs := Basis(Vector3.UP, hd[2])
+		var w: float = hd[3]; var d: float = hd[4]
+		var base := Vector3(c.x, 0, c.y)
+		if i % 3 != 2:
+			# Recinto di legno dietro la casa (tre lati, con un varco).
+			var bz := -d * 0.5 - 6.5; var hx := w * 0.5 + 1.0
+			_fence(base, bs, Vector3(-hx, 0, bz), Vector3(hx, 0, bz), 2.6)
+			_fence(base, bs, Vector3(-hx, 0, bz), Vector3(-hx, 0, -d * 0.5 - 0.5), -1.0)
+			_fence(base, bs, Vector3(hx, 0, bz), Vector3(hx, 0, -d * 0.5 - 0.5), -1.0)
+		var side := 1.0 if i % 2 == 0 else -1.0
+		var pp: Vector3 = base + bs * Vector3(side * (w * 0.5 + 1.6), 0, 0.8)
+		match i % 4:
+			0: _woodpile(pp, hd[2])
+			1: _hay(pp, hd[2])
+			2: _crates(pp, hd[2])
+			3: _woodpile(pp, hd[2] + PI / 2)
+		loot_spots.append(pp + bs * Vector3(side * 1.6, 0, 0))
+		loot_spots[-1].y = ground_y(loot_spots[-1].x, loot_spots[-1].z) + 0.05
+	# Muretti in pietra lungo le strade del villaggio.
+	for seg in [[Vector2(-62, -4.6), Vector2(-44, -3.4)], [Vector2(26, 5.8), Vector2(46, 6.6)], [Vector2(-5.0, 24), Vector2(-5.4, 30)], [Vector2(5.0, -22), Vector2(5.5, -30)], [Vector2(-40, 5.2), Vector2(-60, 4.0)]]:
+		_stone_wall(seg[0], seg[1])
+
+func _cyl_col(center: Vector3, r: float, h: float) -> void:
+	var cs := CollisionShape3D.new(); var c := CylinderShape3D.new(); c.radius = r; c.height = h; cs.shape = c; cs.position = center; body.add_child(cs)
+	_nav_box(Transform3D(Basis(), center), Vector3(r * 1.6, h, r * 1.6))
+
+func _fence(base: Vector3, bs: Basis, a: Vector3, b: Vector3, gap_at: float) -> void:
+	var len := a.distance_to(b); var dir := (b - a).normalized()
+	var n := int(len / 2.0)
+	var rot := atan2(dir.x, dir.z)
+	for i in n:
+		var t0 := i * len / n; var t1 := (i + 1) * len / n
+		var mid := (t0 + t1) * 0.5
+		if gap_at > 0 and absf(mid - len * 0.5) < gap_at * 0.5: continue
+		var p: Vector3 = base + bs * (a + dir * mid)
+		p.y = ground_y(p.x, p.z)
+		var xf := Transform3D(bs * Basis(Vector3.UP, rot), p)
+		var seg := t1 - t0
+		deco("wood", xf * Transform3D(Basis(), Vector3(0, 0.55, -seg * 0.5)), Vector3(0.12, 1.15, 0.12), Color(0.62, 0.55, 0.48))
+		deco("wood", xf * Transform3D(Basis(), Vector3(0, 0.85, 0)), Vector3(0.05, 0.12, seg), Color(0.7, 0.62, 0.52))
+		deco("wood", xf * Transform3D(Basis(), Vector3(0, 0.4, 0)), Vector3(0.05, 0.12, seg), Color(0.7, 0.62, 0.52))
+		solid("wood", xf * Transform3D(Basis(), Vector3(0, 0.55, 0)), Vector3(0.06, 1.1, seg), Color.WHITE, Transform3D.IDENTITY, false)
+
+func _stone_wall(a: Vector2, b: Vector2) -> void:
+	var dir := (b - a); var len := dir.length(); dir /= len
+	var n := int(len / 1.6) + 1
+	for i in n:
+		var t := (i + 0.5) * len / n
+		var p := a + dir * t
+		var y := ground_y(p.x, p.y)
+		var xf := Transform3D(Basis(Vector3.UP, atan2(dir.x, dir.y)), Vector3(p.x, y + 0.5, p.y))
+		solid("stone", xf, Vector3(0.6, 1.1 + rng.randf_range(-0.08, 0.08), len / n + 0.02), Color(0.86, 0.84, 0.8))
+	avoid.append([(a + b) * 0.5, len * 0.5 + 1.5])
+
+func _woodpile(p: Vector3, rot: float) -> void:
+	p.y = ground_y(p.x, p.z)
+	var bs := Basis(Vector3.UP, rot)
+	for row in 4:
+		for k in 6 - row:
+			var lp := Vector3(-1.1 + k * 0.42 + row * 0.21, 0.2 + row * 0.36, 0)
+			geo.cyl("bark", Transform3D(bs * Basis(Vector3.RIGHT, PI / 2), p + bs * (lp + Vector3(0, 0, -0.9))), 0.19, 0.19, 1.8, 7, Color(0.9, 0.85, 0.8))
+	solid("bark", Transform3D(bs, p + Vector3(0, 0.75, 0)), Vector3(2.4, 1.5, 1.8), Color.WHITE, Transform3D.IDENTITY, false)
+
+func _hay(p: Vector3, rot: float) -> void:
+	for k in 3:
+		var q := p + Basis(Vector3.UP, rot) * Vector3(-1.4 + k * 1.4, 0, 0)
+		q.y = ground_y(q.x, q.z)
+		geo.cyl("dirt", Transform3D(Basis(Vector3.UP, rot) * Basis(Vector3.RIGHT, PI / 2), q + Vector3(0, 0.62, 0) + Basis(Vector3.UP, rot) * Vector3(0, 0, -0.6)), 0.62, 0.62, 1.2, 12, Color(1.35, 1.2, 0.7))
+		_cyl_col(q + Vector3(0, 0.62, 0), 0.62, 1.24)
+
+func _crates(p: Vector3, rot: float) -> void:
+	p.y = ground_y(p.x, p.z)
+	var bs := Basis(Vector3.UP, rot)
+	solid("wood", Transform3D(bs, p + Vector3(0, 0.5, 0)), Vector3(1.0, 1.0, 1.0), Color(0.9, 0.8, 0.62))
+	solid("wood", Transform3D(bs, p + bs * Vector3(1.05, 0.45, 0.1)), Vector3(0.9, 0.9, 0.9), Color(0.82, 0.74, 0.58))
+	solid("wood", Transform3D(bs * Basis(Vector3.UP, 0.3), p + bs * Vector3(0.4, 1.4, 0.0)), Vector3(0.8, 0.8, 0.8), Color(0.88, 0.78, 0.6))
+
+# ---------------- rocce ----------------
+func _rock_mesh(seed_i: int) -> Array:
+	var sm := SphereMesh.new(); sm.radial_segments = 14; sm.rings = 8; sm.radius = 1.0; sm.height = 2.0
+	var arr: Array = sm.get_mesh_arrays()
+	var v: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+	var n2 := FastNoiseLite.new(); n2.seed = seed_i; n2.frequency = 0.9
+	for i in v.size():
+		var p := v[i]
+		var k := 1.0 + n2.get_noise_3dv(p * 1.3) * 0.38
+		p *= k
+		p.y = maxf(p.y * 0.72, -0.35)
+		v[i] = p
+	arr[Mesh.ARRAY_VERTEX] = v
+	arr[Mesh.ARRAY_NORMAL] = null; arr[Mesh.ARRAY_TANGENT] = null
+	var st := SurfaceTool.new()
+	var m := ArrayMesh.new(); m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	st.create_from(m, 0); st.generate_normals()
+	var out := st.commit()
+	var mat := StandardMaterial3D.new(); mat.albedo_texture = Mats.tex("rock"); mat.uv1_triplanar = true; mat.uv1_world_triplanar = true
+	mat.uv1_scale = Vector3.ONE * 0.4; mat.roughness = 0.9; mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	out.surface_set_material(0, mat)
+	return [out, v]
+
+func _rocks() -> void:
+	var bases := []
+	for i in 3: bases.append(_rock_mesh(40 + i))
+	var xfs := [[], [], []]
+	var placed := 0
+	var tries := 0
+	while placed < 64 and tries < 3000:
+		tries += 1
+		var p := Vector2(rng.randf_range(-EDGE + 4, EDGE - 4), rng.randf_range(-EDGE + 4, EDGE - 4))
+		var cd := canal_dist(p)
+		var near_canal := cd > 6.5 and cd < 13.0
+		if p.length() < 58.0 and not near_canal: continue
+		if road_dist(p) < 5.0 or cd < 6.5 or _blocked(p, 2.0): continue
+		var big := placed < 14
+		var s := rng.randf_range(1.3, 2.4) if big else rng.randf_range(0.5, 1.2)
+		var k := rng.randi() % 3
+		var y := ground_y(p.x, p.y)
+		var xf := Transform3D(Basis(Vector3.UP, rng.randf() * TAU).scaled(Vector3(s * rng.randf_range(0.9, 1.4), s, s * rng.randf_range(0.8, 1.2))), Vector3(p.x, y - 0.1 * s, p.y))
+		xfs[k].append(xf)
+		var pts := PackedVector3Array()
+		for q in bases[k][1]: pts.append(xf * q)
+		var cs := CollisionShape3D.new(); var sh := ConvexPolygonShape3D.new(); sh.points = pts; cs.shape = sh; body.add_child(cs)
+		var tmp := PackedVector3Array()
+		var am: ArrayMesh = bases[k][0]
+		var fa: PackedVector3Array = am.get_faces()
+		for q in fa: tmp.append(xf * q)
+		nav_faces.append_array(tmp)
+		avoid.append([p, s * 1.3 + 0.8])
+		if big: patrol_points.append(Vector3(p.x, y, p.y) + Vector3(s + 1.5, 0, 0))
+		if placed % 4 == 0:
+			var lp := Vector3(p.x + s + 1.0, 0, p.y); lp.y = ground_y(lp.x, lp.z) + 0.05; loot_spots.append(lp)
+		placed += 1
+	for k in 3:
+		_multimesh(bases[k][0], xfs[k], true)
+
+func _blocked(p: Vector2, r: float) -> bool:
+	for a in avoid:
+		if p.distance_to(a[0]) < a[1] + r: return true
+	return false
+
+func _multimesh(mesh: Mesh, xfs: Array, shadows: bool, vis_end := 0.0) -> MultiMeshInstance3D:
+	if xfs.is_empty(): return null
+	var mm := MultiMesh.new(); mm.transform_format = MultiMesh.TRANSFORM_3D; mm.mesh = mesh
+	mm.instance_count = xfs.size()
+	for i in xfs.size(): mm.set_instance_transform(i, xfs[i])
+	var mmi := MultiMeshInstance3D.new(); mmi.multimesh = mm
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if vis_end > 0.0: mmi.visibility_range_end = vis_end; mmi.visibility_range_end_margin = 6.0
+	add_child(mmi)
+	return mmi
+
+# ---------------- bosco ----------------
+func _spruce_mesh() -> ArrayMesh:
+	var g = Geo.new()
+	g.cyl("bark", Transform3D(), 0.26, 0.06, 9.5, 8, Color(1, 1, 1), false)
+	var tiers := 7
+	for i in tiers:
+		var t := float(i) / (tiers - 1)
+		var y := 1.6 + t * 7.0
+		var r := lerpf(2.5, 0.55, t)
+		var h := lerpf(2.4, 1.6, t)
+		var c := Color(0.75, 0.82, 0.72).lerp(Color(1.08, 1.1, 1.0), t)
+		g.cyl("needles", Transform3D(Basis(Vector3.UP, i * 0.7), Vector3(0, y, 0)), r, 0.0, h, 9, c, false)
+		# Fondo del cono, più scuro.
+		g.cyl("needles", Transform3D(Basis(Vector3.UP, i * 0.7), Vector3(0, y, 0)), r, r * 0.2, -0.25, 9, c.darkened(0.45), false)
+	return g.build(Mats.get_mat)
+
+func _broad_mesh(bush: bool) -> ArrayMesh:
+	var g = Geo.new()
+	var crown_y := 0.9 if bush else 5.2
+	var cr := 1.4 if bush else 2.6
+	if not bush:
+		g.cyl("birch", Transform3D(), 0.17, 0.07, 7.2, 7, Color.WHITE, false)
+		g.cyl("birch", Transform3D(Basis(Vector3.FORWARD, 0.5), Vector3(0, 3.8, 0)), 0.07, 0.03, 2.0, 5, Color.WHITE, false)
+	var r2 := RandomNumberGenerator.new(); r2.seed = 77 if bush else 78
+	var clusters := 6 if bush else 9
+	var center := Vector3(0, crown_y, 0)
+	for i in clusters:
+		var dir := Vector3(r2.randf_range(-1, 1), r2.randf_range(-0.5, 1.0), r2.randf_range(-1, 1)).normalized()
+		var c := center + dir * cr * r2.randf_range(0.25, 0.65)
+		var s := cr * r2.randf_range(0.9, 1.25)
+		for q in 3:
+			var bs := Basis(Vector3.UP, q * PI / 3 + r2.randf()) * Basis(Vector3.RIGHT, r2.randf_range(-0.4, 0.4))
+			var pts := [c + bs * Vector3(-s, -s, 0) * 0.5, c + bs * Vector3(s, -s, 0) * 0.5, c + bs * Vector3(s, s, 0) * 0.5, c + bs * Vector3(-s, s, 0) * 0.5]
+			var uvs := [Vector2(0, 1), Vector2(1, 1), Vector2(1, 0), Vector2(0, 0)]
+			var ns := []
+			for p in pts: ns.append(((p - center) + Vector3(0, cr * 0.3, 0)).normalized())
+			var col := Color(1, 1, 1) * r2.randf_range(0.85, 1.1)
+			g.tri_n("leaves", pts[0], pts[1], pts[2], ns[0], ns[1], ns[2], uvs[0], uvs[1], uvs[2], col)
+			g.tri_n("leaves", pts[0], pts[2], pts[3], ns[0], ns[2], ns[3], uvs[0], uvs[2], uvs[3], col)
+	return g.build(Mats.get_mat)
 
 func _forest() -> void:
-	# Foresta di pini intorno all'aeroporto: la parte interna ha collisioni, quella esterna fa da orizzonte.
-	var n := 0; var t := 0
-	while n < 230 and t < 3000:
-		t += 1
-		var z := rng.randf_range(176, 245) if rng.randf() < 0.45 else rng.randf_range(-245, -188)
-		var x := rng.randf_range(-345, 345)
-		if not free_rect(x, z, 3): continue
-		var s := rng.randf_range(0.9, 1.4); var p := Vector3(x, 0, z)
-		_tree(p, trees_batch, s)
-		var sh := CollisionShape3D.new(); var cy := CylinderShape3D.new(); cy.radius = 0.45; cy.height = 8.0; sh.shape = cy; sh.position = p + Vector3.UP * 4; body.add_child(sh)
-		_mark(p, Vector3(1, 1, 1), 0.0)
-		n += 1
-	for i in 420:
-		var a := rng.randf() * TAU; var r := rng.randf_range(1.0, 1.7)
-		var p := Vector3(cos(a) * (HALF.x + 18) * r, 0, sin(a) * (HALF.y + 18) * r)
-		if absf(p.x) < HALF.x + 8 and absf(p.z) < HALF.y + 8: continue
-		_tree(p, trees_batch, rng.randf_range(1.1, 1.9))
+	var spruce := _spruce_mesh(); var broad := _broad_mesh(false); var bush := _broad_mesh(true)
+	var CH := 87.0
+	var chunks := {}
+	var cell := 6.2
+	var n := int(EDGE * 2 / cell)
+	for iz in n:
+		for ix in n:
+			var p := Vector2(-EDGE + (ix + rng.randf_range(0.1, 0.9)) * cell, -EDGE + (iz + rng.randf_range(0.1, 0.9)) * cell)
+			var r := p.length()
+			var dens := smoothstep(54.0, 72.0, r) * 0.82
+			if r < 54.0: dens = 0.07 # qualche albero nei giardini
+			if rng.randf() > dens: continue
+			if road_dist(p) < 4.5 or canal_dist(p) < 7.0 or _blocked(p, 1.0): continue
+			var kind := 0 if rng.randf() < 0.58 else 1
+			if r < 54.0: kind = 1
+			if rng.randf() < 0.14: kind = 2
+			var s := rng.randf_range(0.75, 1.3)
+			var y := ground_y(p.x, p.y) - 0.1
+			var xf := Transform3D(Basis(Vector3.UP, rng.randf() * TAU).scaled(Vector3(s, s * rng.randf_range(0.9, 1.15), s)), Vector3(p.x, y, p.y))
+			var key := "%d_%d_%d" % [kind, int((p.x + HALF) / CH), int((p.y + HALF) / CH)]
+			if not chunks.has(key): chunks[key] = []
+			chunks[key].append(xf)
+			if kind != 2:
+				var tr := 0.3 * s if kind == 0 else 0.22 * s
+				var cs := CollisionShape3D.new(); var c := CylinderShape3D.new(); c.radius = tr; c.height = 5.0; cs.shape = c
+				cs.position = Vector3(p.x, y + 2.5, p.y); body.add_child(cs)
+				_nav_box(Transform3D(Basis(), Vector3(p.x, y + 1.5, p.y)), Vector3(tr * 1.6, 3.0, tr * 1.6))
+				trunks.append([p, tr])
+			avoid.append([p, 1.2])
+	for key in chunks:
+		var kind := int(key.split("_")[0])
+		_multimesh([spruce, broad, bush][kind], chunks[key], kind != 2, 150.0)
+
+func _grass() -> void:
+	var g = Geo.new()
+	for q in 3:
+		var bs := Basis(Vector3.UP, q * PI / 3)
+		var pts := [bs * Vector3(-0.5, 0, 0), bs * Vector3(0.5, 0, 0), bs * Vector3(0.5, 0.75, 0), bs * Vector3(-0.5, 0.75, 0)]
+		var uvs := [Vector2(0, 1), Vector2(1, 1), Vector2(1, 0), Vector2(0, 0)]
+		for t in [[0, 1, 2], [0, 2, 3]]:
+			g.tri_n("tuft", pts[t[0]], pts[t[1]], pts[t[2]], Vector3.UP, Vector3.UP, Vector3.UP, uvs[t[0]], uvs[t[1]], uvs[t[2]])
+	var mesh: ArrayMesh = g.build(Mats.get_mat)
+	var CH := 40.0
+	var chunks := {}
+	for i in 9000:
+		var p := Vector2(rng.randf_range(-EDGE, EDGE), rng.randf_range(-EDGE, EDGE))
+		if road_dist(p) < 3.2 or canal_dist(p) < 5.8 or p.length() < 10.0 or _blocked(p, 0.0): continue
+		var s := rng.randf_range(0.6, 1.25)
+		var xf := Transform3D(Basis(Vector3.UP, rng.randf() * TAU).scaled(Vector3(s, s * rng.randf_range(0.7, 1.2), s)), Vector3(p.x, ground_y(p.x, p.y) - 0.04, p.y))
+		var key := Vector2i(int((p.x + HALF) / CH), int((p.y + HALF) / CH))
+		if not chunks.has(key): chunks[key] = []
+		chunks[key].append(xf)
+	for key in chunks: _multimesh(mesh, chunks[key], false, 42.0)
+
+# ---------------- punti di partenza ----------------
+func _spawns() -> void:
+	for p in [Vector2(-92, -3), Vector2(-90, -0.5)]:
+		spawn_players.append(Vector3(p.x, ground_y(p.x, p.y) + 0.2, p.y))
+	for p in [Vector2(96, -58), Vector2(100, 38), Vector2(22, -102), Vector2(-28, 104), Vector2(-96, 64), Vector2(44, 100), Vector2(-74, -96), Vector2(108, -4), Vector2(30, -70), Vector2(-60, -70)]:
+		spawn_bots.append(Vector3(p.x, ground_y(p.x, p.y) + 0.2, p.y))
+	for p in [Vector2(0, 0), Vector2(-80, 30), Vector2(-80, -40), Vector2(85, -30), Vector2(90, 60), Vector2(30, 95), Vector2(-40, 95), Vector2(-10, -90), Vector2(40, -90)]:
+		patrol_points.append(Vector3(p.x, ground_y(p.x, p.y), p.y))
+	# Gli oggetti a terra stanno sempre sopra il terreno o sul pavimento.
+	for i in loot_spots.size():
+		var l: Vector3 = loot_spots[i]
+		l.y = maxf(l.y, ground_y(l.x, l.z) + 0.05)
+		loot_spots[i] = l
+
+# ---------------- navigazione dei bot ----------------
+func setup_navigation(save_path := "") -> void:
+	nav_region = NavigationRegion3D.new(); add_child(nav_region)
+	var map := get_world_3d().navigation_map
+	NavigationServer3D.map_set_cell_size(map, 0.25); NavigationServer3D.map_set_cell_height(map, 0.2)
+	var mesh := _new_navmesh()
+	var src := NavigationMeshSourceGeometryData3D.new(); src.add_faces(nav_faces, Transform3D.IDENTITY)
+	if save_path != "":
+		NavigationServer3D.bake_from_source_geometry_data(mesh, src)
+		ResourceSaver.save(mesh, save_path, ResourceSaver.FLAG_COMPRESS)
+		nav_region.navigation_mesh = mesh; nav_ready = true
+	else:
+		NavigationServer3D.bake_from_source_geometry_data_async(mesh, src, func(): nav_region.navigation_mesh = mesh; nav_ready = true)
+
+func _new_navmesh() -> NavigationMesh:
+	var mesh := NavigationMesh.new()
+	mesh.cell_size = 0.25; mesh.cell_height = 0.2
+	mesh.agent_radius = 0.25; mesh.agent_height = 1.8; mesh.agent_max_climb = 0.4; mesh.agent_max_slope = 42.0
+	mesh.region_min_size = 4.0
+	mesh.filter_baking_aabb = AABB(Vector3(-EDGE, -3, -EDGE), Vector3(EDGE * 2, 20, EDGE * 2))
+	return mesh
+
+func find_path(a: Vector3, b: Vector3) -> PackedVector3Array:
+	if not nav_ready: return PackedVector3Array([b])
+	return NavigationServer3D.map_get_path(get_world_3d().navigation_map, a, b, true)
+
+func closest_nav(p: Vector3) -> Vector3:
+	if not nav_ready: return p
+	return NavigationServer3D.map_get_closest_point(get_world_3d().navigation_map, p)
+
+# Quanto il punto è nascosto tra gli alberi (0 radura, 1 bosco fitto): riduce la vista dei bot.
+func cover_at(p: Vector3) -> float:
+	var n := 0
+	var q := Vector2(p.x, p.z)
+	for t in trunks:
+		if q.distance_squared_to(t[0]) < 64.0: n += 1
+	return clampf(n / 6.0, 0.0, 1.0)

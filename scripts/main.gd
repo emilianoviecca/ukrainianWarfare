@@ -1,361 +1,601 @@
 extends Node3D
+# Regole di partita, oggetti a terra, porte e rete. Il telefono ospite (id 1) decide nemici, danni e raccolte.
 const World := preload("res://scripts/world.gd")
 const Player := preload("res://scripts/player.gd")
 const Bot := preload("res://scripts/bot.gd")
 const Hud := preload("res://scripts/hud.gd")
 const Fx := preload("res://scripts/fx.gd")
-const Batch := preload("res://scripts/mesh_batch.gd")
+const Net := preload("res://scripts/net.gd")
 const Humanoid := preload("res://scripts/humanoid.gd")
-enum { MENU, PLAY, END }
+const Geo := preload("res://scripts/geo.gd")
+const Mats := preload("res://scripts/mats.gd")
+const W := preload("res://scripts/weapons.gd")
+enum { MENU, LOBBY, PLAY, END }
+const BOTS := 4
 const DIFF := [
-	{"name": "Recluta", "bots": 14, "dmg": 0.6, "skill": 0.7, "tokens": 1, "vision": 75.0},
-	{"name": "Soldato", "bots": 20, "dmg": 0.8, "skill": 0.85, "tokens": 2, "vision": 95.0},
-	{"name": "Veterano", "bots": 26, "dmg": 1.05, "skill": 1.05, "tokens": 3, "vision": 125.0},
+	{"name": "Recluta", "skill": 0.7, "vision": 80.0, "dmg": 0.6},
+	{"name": "Soldato", "skill": 0.88, "vision": 105.0, "dmg": 0.8},
+	{"name": "Veterano", "skill": 1.08, "vision": 135.0, "dmg": 1.0},
 ]
-const PHASES := [[50.0, 45.0, 255.0, 1.5], [35.0, 40.0, 165.0, 3.0], [30.0, 35.0, 100.0, 5.0], [28.0, 28.0, 55.0, 8.0], [22.0, 22.0, 26.0, 13.0], [18.0, 20.0, 9.0, 22.0]]
 var mode := MENU
-var difficulty := 1; var sensitivity := 1
-var world; var player; var hud; var fx
+var difficulty := 1; var sensitivity := 1; var quality := 1
+var world; var player; var hud; var fx; var net
 var menu_cam: Camera3D; var menu_a := 0.0
-var bots := []; var alive := 0; var kills := 0; var total := 0
-var loot := []
-var match_t := 0.0; var enemy_damage := 1.0; var max_tokens := 3; var fire_tokens := 0; var path_budget := 2
-var z_center := Vector2.ZERO; var z_radius := 450.0; var z_from_c := Vector2.ZERO; var z_from_r := 450.0; var z_to_c := Vector2.ZERO; var z_to_r := 450.0
-var z_phase := -1; var z_t := 0.0; var z_shrinking := false; var z_dps := 0.0; var zone_tick := 0.0; var bomb_t := 3.0
-var zone_mesh: MeshInstance3D
-var helis := []; var rotor: AudioStreamPlayer3D
-var fps_t := 0.0; var fps_frames := 0; var low_fps_n := 0; var quality := 2; var sun: DirectionalLight3D
+var sun: DirectionalLight3D
+var humans_list := []; var bots := []; var soldiers := {}
+var loot := {}; var loot_nodes := {}; var next_loot := 1
+var match_t := 0.0; var kills := 0; var coop := false
+var spectate = null
+var bots_send_t := 0.0
 var test_mode := ""
+var paused := false
+var last_req_pick := -1
+var last_hit_by := {} # sid nemico -> sid di chi l'ha colpito per ultimo
 
 func _ready() -> void:
 	randomize()
 	process_mode = Node.PROCESS_MODE_PAUSABLE
 	_load_settings()
 	_env()
-	world = World.new(); add_child(world); world.build()
+	world = World.new(); add_child(world); world.build(); world.setup_navigation()
 	fx = Fx.new(); fx.main = self; add_child(fx); fx.setup()
-	_smokes()
-	_zone_visual()
+	net = Net.new(); add_child(net)
 	hud = Hud.new(); hud.main = self
 	var layer := CanvasLayer.new(); layer.process_mode = Node.PROCESS_MODE_ALWAYS; add_child(layer); layer.add_child(hud); hud.build()
-	menu_cam = Camera3D.new(); menu_cam.far = 1500.0; menu_cam.fov = 58.0; add_child(menu_cam); menu_cam.make_current()
-	get_viewport().scaling_3d_scale = 0.85
+	menu_cam = Camera3D.new(); menu_cam.far = 600.0; menu_cam.fov = 58.0; add_child(menu_cam); menu_cam.make_current()
+	_apply_quality()
 	Engine.max_fps = 60
-	var args := OS.get_cmdline_user_args()
-	for a in args:
+	multiplayer.peer_connected.connect(_on_peer_connected)
+	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+	multiplayer.connected_to_server.connect(_on_connected)
+	multiplayer.connection_failed.connect(_on_connect_failed)
+	multiplayer.server_disconnected.connect(_on_server_lost)
+	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--test="): test_mode = a.substr(7)
 	if test_mode != "":
 		var t = load("res://scripts/autotest.gd").new(); t.main = self; add_child(t)
-	elif Engine.has_meta("autostart"):
-		Engine.remove_meta("autostart"); start_match()
 
 func _load_settings() -> void:
 	var c := ConfigFile.new()
 	if c.load("user://settings.cfg") == OK:
-		difficulty = int(c.get_value("g", "diff", 1)); sensitivity = int(c.get_value("g", "sens", 1))
+		difficulty = int(c.get_value("g", "diff", 1)); sensitivity = int(c.get_value("g", "sens", 1)); quality = int(c.get_value("g", "qual", 1))
 
 func save_settings() -> void:
-	var c := ConfigFile.new(); c.set_value("g", "diff", difficulty); c.set_value("g", "sens", sensitivity); c.save("user://settings.cfg")
+	var c := ConfigFile.new(); c.set_value("g", "diff", difficulty); c.set_value("g", "sens", sensitivity); c.set_value("g", "qual", quality); c.save("user://settings.cfg")
 
 func _env() -> void:
 	var env := Environment.new()
 	var sky := Sky.new(); var ps := ProceduralSkyMaterial.new()
-	ps.sky_top_color = Color(0.40, 0.48, 0.58); ps.sky_horizon_color = Color(0.74, 0.74, 0.72); ps.ground_horizon_color = Color(0.56, 0.56, 0.52); ps.ground_bottom_color = Color(0.3, 0.3, 0.27); ps.sun_angle_max = 18.0; sky.sky_material = ps
+	ps.sky_top_color = Color(0.36, 0.52, 0.74); ps.sky_horizon_color = Color(0.72, 0.78, 0.82); ps.ground_horizon_color = Color(0.6, 0.64, 0.62); ps.ground_bottom_color = Color(0.25, 0.28, 0.24)
+	ps.sun_angle_max = 20.0; sky.sky_material = ps
 	env.background_mode = Environment.BG_SKY; env.sky = sky
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR; env.ambient_light_color = Color(0.68, 0.72, 0.78); env.ambient_light_energy = 0.5
-	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC; env.tonemap_white = 1.3
-	env.fog_enabled = true; env.fog_light_color = Color(0.70, 0.72, 0.72); env.fog_density = 0.0014; env.fog_sky_affect = 0.35; env.fog_aerial_perspective = 0.0
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY; env.ambient_light_energy = 0.75
+	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC; env.tonemap_white = 1.4; env.tonemap_exposure = 1.05
+	env.fog_enabled = true; env.fog_light_color = Color(0.72, 0.78, 0.82); env.fog_density = 0.0055; env.fog_sky_affect = 0.25
 	var we := WorldEnvironment.new(); we.environment = env; add_child(we)
-	sun = DirectionalLight3D.new(); sun.rotation_degrees = Vector3(-42, -38, 0); sun.light_energy = 0.9; sun.light_color = Color(1.0, 0.95, 0.86)
-	sun.shadow_enabled = true; sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL; sun.directional_shadow_max_distance = 70.0; sun.shadow_opacity = 0.85; sun.shadow_blur = 1.2
+	sun = DirectionalLight3D.new(); sun.rotation_degrees = Vector3(-48, -32, 0); sun.light_energy = 1.15; sun.light_color = Color(1.0, 0.95, 0.86)
+	sun.shadow_enabled = true; sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS; sun.directional_shadow_max_distance = 60.0
+	sun.shadow_opacity = 0.8; sun.shadow_blur = 1.0; sun.shadow_bias = 0.04
 	add_child(sun)
 
-func _smokes() -> void:
-	var mt := StandardMaterial3D.new(); mt.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED; mt.albedo_texture = fx.tex_smoke; mt.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mt.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES; mt.vertex_color_use_as_albedo = true
-	var qm := QuadMesh.new(); qm.material = mt
-	var grad := Gradient.new(); grad.offsets = PackedFloat32Array([0.0, 0.2, 1.0]); grad.colors = PackedColorArray([Color(0.16, 0.15, 0.14, 0.0), Color(0.15, 0.14, 0.13, 0.38), Color(0.4, 0.4, 0.39, 0.0)])
-	var cv := Curve.new(); cv.add_point(Vector2(0, 0.35)); cv.add_point(Vector2(1, 1))
-	for s in world.smoke_spots:
-		var p := CPUParticles3D.new(); p.mesh = qm; p.amount = 22; p.lifetime = 9.0; p.preprocess = 9.0; p.position = s; p.cast_shadow = 0
-		p.direction = Vector3(0.22, 1, 0.1); p.spread = 9.0; p.gravity = Vector3(0.45, 0.25, 0.1); p.initial_velocity_min = 1.2; p.initial_velocity_max = 2.2
-		p.scale_amount_min = 6.0; p.scale_amount_max = 9.0; p.scale_amount_curve = cv; p.color_ramp = grad; p.local_coords = false
-		add_child(p)
+func _apply_quality() -> void:
+	get_viewport().scaling_3d_scale = [0.7, 0.85, 1.0][quality]
+	sun.shadow_enabled = quality > 0
+	sun.directional_shadow_max_distance = [30.0, 45.0, 75.0][quality]
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if quality == 2 else DirectionalLight3D.SHADOW_ORTHOGONAL
+	for c in world.get_children():
+		if c is MultiMeshInstance3D and c.visibility_range_end > 0.0 and c.visibility_range_end < 60.0:
+			c.visible = quality > 0
+	RenderingServer.directional_shadow_atlas_set_size([1024, 2048, 4096][quality], true)
 
-func _zone_visual() -> void:
-	var sh := Shader.new()
-	sh.code = """shader_type spatial;
-render_mode unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled;
-varying float h;
-uniform vec3 col = vec3(1.0,0.38,0.12);
-void vertex(){ h = VERTEX.y + 0.5; }
-void fragment(){ ALBEDO = col; float s = 0.5+0.5*sin(h*42.0 + TIME*1.6); ALPHA = (0.05+0.09*s) * pow(1.0-h,2.2); }"""
-	var m := ShaderMaterial.new(); m.shader = sh
-	var cm := CylinderMesh.new(); cm.top_radius = 1.0; cm.bottom_radius = 1.0; cm.height = 1.0; cm.radial_segments = 72; cm.rings = 1; cm.cap_top = false; cm.cap_bottom = false
-	zone_mesh = MeshInstance3D.new(); zone_mesh.mesh = cm; zone_mesh.material_override = m; zone_mesh.cast_shadow = 0; zone_mesh.visible = false; add_child(zone_mesh)
+func cycle_quality() -> void:
+	quality = (quality + 1) % 3; save_settings(); _apply_quality()
 
-func start_match() -> void:
-	var d: Dictionary = DIFF[difficulty]
-	enemy_damage = d.dmg; max_tokens = d.tokens; total = d.bots; alive = total
-	player = Player.new(); add_child(player); player.setup(self, hud)
-	var spawns := [Vector3(-34, 0, 44), Vector3(-205, 0, 36), Vector3(165, 0, -28), Vector3(-248, 0, -25), Vector3(-6, 0, -48)]
-	var sp: Vector3 = spawns[randi() % spawns.size()]
-	player.global_position = world.pos_of(world.nearest_free(world.cell_of(sp)))
-	player.yaw = randf() * TAU
+# ---------------- avvio partite ----------------
+func start_single() -> void:
+	net.stop(); coop = false
+	_begin(randi(), difficulty, [1])
+
+func host_lobby() -> void:
+	var err: int = net.host()
+	if err != OK:
+		hud.lobby_message("Impossibile creare la partita (errore %d)." % err); return
+	coop = true; mode = LOBBY
+	hud.show_lobby(true)
+
+func join_lobby() -> void:
+	net.search(); coop = true; mode = LOBBY
+	hud.show_lobby(false)
+
+func join_ip(ip: String) -> void:
+	var err: int = net.join(ip)
+	if err != OK: hud.lobby_message("Indirizzo non valido."); return
+	hud.lobby_message("Collegamento a %s…" % ip)
+
+func leave_lobby() -> void:
+	net.stop(); coop = false; to_menu()
+
+func host_start() -> void:
+	if not multiplayer.is_server(): return
+	var ids := [1]
+	for p in multiplayer.get_peers(): ids.append(p)
+	var s := randi()
+	if ids.size() > 1: _rpc_start.rpc(s, difficulty, ids)
+	coop = ids.size() > 1
+	_begin(s, difficulty, ids)
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_start(s: int, diff: int, ids: Array) -> void:
+	coop = true
+	_begin(s, diff, ids)
+
+func _on_peer_connected(_id: int) -> void:
+	if multiplayer.is_server():
+		hud.lobby_message("Compagno collegato! Premi COMBATTI.")
+		hud.lobby_ready(true)
+
+func _on_peer_disconnected(id: int) -> void:
+	if mode == PLAY and soldiers.has(id):
+		var p = soldiers[id]
+		hud.message("Il compagno si è scollegato", 3.0)
+		humans_list.erase(p); soldiers.erase(id); p.queue_free()
+		if spectate == p: spectate = null
+		_check_end()
+	elif mode == LOBBY:
+		hud.lobby_message("Il compagno si è scollegato."); hud.lobby_ready(false)
+
+func _on_connected() -> void:
+	hud.lobby_message("Collegato! In attesa che l'ospite avvii la partita…")
+
+func _on_connect_failed() -> void:
+	hud.lobby_message("Collegamento non riuscito. Siete sulla stessa rete Wi-Fi?")
+	net.search()
+
+func _on_server_lost() -> void:
+	net.stop()
+	if mode == PLAY or mode == END:
+		to_menu(); hud.message("L'ospite ha chiuso la partita", 3.0)
+	else:
+		hud.lobby_message("L'ospite ha chiuso la partita."); net.search()
+
+func _clear_match() -> void:
+	for s in soldiers.values(): s.queue_free()
+	soldiers.clear(); humans_list.clear(); bots.clear()
+	for n in loot_nodes.values(): n.queue_free()
+	loot.clear(); loot_nodes.clear(); next_loot = 1
+	player = null; spectate = null; last_hit_by.clear()
+	for d in world.doors: d.set_open(false)
+
+func _begin(s: int, diff: int, ids: Array) -> void:
+	_clear_match()
+	var r := RandomNumberGenerator.new(); r.seed = s
+	var me := multiplayer.get_unique_id()
+	for i in ids.size():
+		var id: int = ids[i]
+		var p = Player.new(); add_child(p)
+		p.sid = id
+		if id == me: p.setup_local(self, hud, "nato"); player = p
+		else: p.setup_remote(self, "nato")
+		var sp: Vector3 = world.spawn_players[i % world.spawn_players.size()]
+		p.global_position = sp; p.spawn_point = sp; p.yaw = -PI / 2; p.net_pos = sp; p.net_yaw = p.yaw
+		soldiers[id] = p; humans_list.append(p)
+	var spots: Array = world.spawn_bots.duplicate()
+	_shuffle(spots, r)
+	var d: Dictionary = DIFF[diff]
+	for i in BOTS:
+		var b = Bot.new(); add_child(b)
+		b.sid = -(i + 1) # i nemici hanno identificativi negativi, i giocatori quelli di rete
+		if multiplayer.is_server(): b.setup_bot(self, d.skill, d.vision, d.dmg)
+		else: b.setup_puppet(self)
+		b.global_position = spots[i]; b.net_pos = spots[i]
+		soldiers[b.sid] = b; bots.append(b)
+	_place_loot(r)
+	match_t = 0.0; kills = 0
+	mode = PLAY; paused = false; get_tree().paused = false
 	player.cam.make_current()
-	for i in total:
-		var b := Bot.new(); add_child(b); b.setup(self, d.skill, d.vision)
-		var p := Vector3.ZERO
-		for t in 40:
-			p = Vector3(randf_range(-330, 330), 0, randf_range(-235, 235))
-			if world.is_free(p) and p.distance_to(player.global_position) > 130.0: break
-		b.global_position = world.pos_of(world.nearest_free(world.cell_of(p)))
-		b.last_pos = b.global_position
-		bots.append(b)
-	_spawn_loot()
-	_helicopters()
-	mode = PLAY; hud.set_mode(PLAY)
-	z_phase = -1; _next_phase()
-	hud.message("24 febbraio 2022 — Aeroporto Antonov, Hostomel", 5.0)
-	hud.message2("Le truppe aviotrasportate russe stanno atterrando. Difendi l'aeroporto.", 5.0)
+	hud.set_mode(PLAY)
+	hud.message("Trova un'arma! Nemici: %d" % BOTS, 4.0)
 
-func _loot_item(type: String, p: Vector3) -> void:
-	var b = Batch.new(); var n := Node3D.new(); var col := Color.WHITE
-	match type:
-		"ak", "svd", "pistol":
-			var gm: Mesh = Humanoid.gun_mesh(type)
-			var g := MeshInstance3D.new(); g.mesh = gm; g.material_override = Humanoid.mat; g.rotation = Vector3(0, 0, PI / 2 * 0.15); g.position.y = 0.5; g.scale = Vector3(1.5, 1.5, 1.5); n.add_child(g); col = Color(1, 0.75, 0.15)
-		"ammo", "ammo_ak", "ammo_svd":
-			b.at(Vector3(0, 0.25, 0), Vector3(0.7, 0.45, 0.45), Color(0.27, 0.33, 0.18)); b.at(Vector3(0, 0.5, 0), Vector3(0.72, 0.06, 0.47), Color(0.75, 0.62, 0.2)); col = Color(0.95, 0.8, 0.3)
-		"med":
-			b.at(Vector3(0, 0.25, 0), Vector3(0.55, 0.42, 0.3), Color(0.92, 0.92, 0.9)); b.at(Vector3(0, 0.25, -0.16), Vector3(0.28, 0.09, 0.02), Color(0.85, 0.1, 0.1)); b.at(Vector3(0, 0.25, -0.16), Vector3(0.09, 0.28, 0.02), Color(0.85, 0.1, 0.1)); col = Color(0.95, 0.3, 0.3)
-		"armor":
-			b.at(Vector3(0, 0.45, 0), Vector3(0.5, 0.65, 0.22), Color(0.22, 0.27, 0.17)); b.at(Vector3(0, 0.45, -0.12), Vector3(0.28, 0.3, 0.03), Color(0.14, 0.16, 0.12)); col = Color(0.35, 0.65, 1.0)
-	if type in ["ammo", "ammo_ak", "ammo_svd", "med", "armor"]:
-		var mi := MeshInstance3D.new(); mi.mesh = b.build(); mi.material_override = Humanoid.mat; n.add_child(mi)
-	var ring := MeshInstance3D.new(); var cm := CylinderMesh.new(); cm.top_radius = 0.7; cm.bottom_radius = 0.7; cm.height = 0.02; cm.radial_segments = 16; ring.mesh = cm
-	var rm := StandardMaterial3D.new(); rm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED; rm.albedo_color = Color(col.r, col.g, col.b, 0.45); rm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA; ring.material_override = rm; ring.position.y = 0.03; ring.cast_shadow = 0; n.add_child(ring)
-	add_child(n); n.global_position = p
-	loot.append({"n": n, "type": type})
+static func _shuffle(a: Array, r: RandomNumberGenerator) -> void:
+	for i in range(a.size() - 1, 0, -1):
+		var j := r.randi_range(0, i)
+		var t = a[i]; a[i] = a[j]; a[j] = t
 
-func _drop(type: String, body_p: Vector3, off: Vector3) -> void:
-	var p := body_p + off
-	if not ray(body_p + Vector3.UP * 0.5, p + Vector3.UP * 0.5, 1).is_empty(): p = body_p
-	_loot_item(type, p)
+# Stessa distribuzione su entrambi i telefoni: dipende solo dal seme della partita.
+func _place_loot(r: RandomNumberGenerator) -> void:
+	var spots: Array = world.loot_spots.duplicate()
+	_shuffle(spots, r)
+	var items := []
+	for t in ["sudden_death", "sudden_death", "terminator", "terminator", "terminator", "wasp", "wasp", "wasp", "wasp"]: items.append(t)
+	for i in 5: items.append("desert_eagle")
+	for i in 4: items.append("knife")
+	var weapons_n := items.size()
+	var ammo_types := ["sudden_death", "terminator", "terminator", "wasp", "wasp", "desert_eagle", "desert_eagle"]
+	while items.size() < mini(spots.size(), 56):
+		items.append("ammo_" + ammo_types[r.randi() % ammo_types.size()])
+	for i in items.size():
+		var t: String = items[i]
+		var p: Vector3 = spots[i]
+		var it := {"t": t}
+		if t.begins_with("ammo_"): it.n = W.BOX[t.substr(5)]
+		_add_loot(next_loot, it, p); next_loot += 1
+		# Ogni arma da fuoco ha accanto una scatola di colpi.
+		if i < weapons_n and W.DATA[t].mag > 0:
+			_add_loot(next_loot, {"t": "ammo_" + t, "n": W.BOX[t]}, p + Vector3(0.55, 0, 0.3)); next_loot += 1
 
-func _spawn_loot() -> void:
-	var spots: Array = world.loot_spots.duplicate(); spots.shuffle()
-	var kinds := []
-	for k in [["ak", 8], ["svd", 3], ["ammo", 13], ["med", 10], ["armor", 7]]:
-		for i in k[1]: kinds.append(k[0])
-	kinds.shuffle()
-	# Un fucile sempre vicino al punto di partenza: la prima sparatoria non è persa in partenza.
-	_loot_item("ak", _near_free(player.global_position, 13.0))
-	for k in kinds:
-		var p: Vector3
-		if not spots.is_empty(): p = spots.pop_back()
-		else:
-			p = Vector3(randf_range(-320, 320), 0, randf_range(-225, 225))
-		_loot_item(k, world.pos_of(world.nearest_free(world.cell_of(p))))
+func _loot_mesh(t: String) -> Mesh:
+	var key := "loot_" + t
+	if Humanoid.cache.has(key): return Humanoid.cache[key]
+	var m: Mesh
+	if t.begins_with("ammo_"):
+		var g = Geo.new()
+		var c := Color(0.32, 0.38, 0.24)
+		match t.substr(5):
+			"sudden_death": c = Color(0.45, 0.30, 0.2)
+			"wasp": c = Color(0.26, 0.32, 0.4)
+			"desert_eagle": c = Color(0.4, 0.4, 0.42)
+		g.at("plain", Vector3(0, 0.1, 0), Vector3(0.36, 0.2, 0.22), c)
+		g.at("plain", Vector3(0, 0.205, 0), Vector3(0.37, 0.02, 0.06), Color(0.85, 0.75, 0.2))
+		m = g.build(Mats.get_mat)
+	else:
+		m = Humanoid.gun_mesh(t)
+	Humanoid.cache[key] = m
+	return m
 
-func _near_free(c: Vector3, r: float) -> Vector3:
-	for i in 30:
-		var a := randf() * TAU
-		var p := c + Vector3(cos(a), 0, sin(a)) * r
-		if world.is_free(p) and ray(c + Vector3.UP, p + Vector3.UP, 1).is_empty(): return p
-	return world.pos_of(world.nearest_free(world.cell_of(c)))
+func _add_loot(id: int, it: Dictionary, p: Vector3) -> void:
+	loot[id] = it.duplicate(); loot[id].p = p
+	var n := MeshInstance3D.new(); n.mesh = _loot_mesh(it.t)
+	if it.t.begins_with("ammo_"):
+		n.position = p; n.rotation.y = float(id) * 1.7
+	else:
+		# Arma appoggiata a terra, di lato.
+		n.position = p + Vector3(0, 0.05, 0); n.rotation = Vector3(0, float(id) * 1.3, PI / 2)
+	n.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF; n.visibility_range_end = 70.0
+	add_child(n); loot_nodes[id] = n
 
-func _helicopters() -> void:
-	var b = Batch.new(); var g := Color(0.20, 0.23, 0.17); var X90 := Basis(Vector3.RIGHT, PI / 2)
-	b.at(Vector3(0, 0, 0), Vector3(2.5, 2.6, 9), g); b.cyl(Transform3D(X90, Vector3(0, 0, -5.5)), 0.9, 1.2, 1.5, 8, Color(0.1, 0.13, 0.15)); b.at(Vector3(0, 0.7, 9), Vector3(0.7, 0.7, 9), g); b.at(Vector3(0, 1.8, 13), Vector3(0.3, 3, 1.1), g); b.at(Vector3(0, 1.7, 0), Vector3(1.4, 0.7, 3), g)
-	var hm: ArrayMesh = b.build()
-	var rb = Batch.new(); rb.at(Vector3.ZERO, Vector3(21, 0.06, 0.55), Color(0.08, 0.08, 0.08)); rb.at(Vector3.ZERO, Vector3(0.55, 0.06, 21), Color(0.08, 0.08, 0.08)); var rm: ArrayMesh = rb.build()
-	var start := Vector3(420, 42, -60); var dirv := Vector3(-1, 0, 0.18).normalized()
-	for i in 3:
-		var n := Node3D.new(); var body := MeshInstance3D.new(); body.mesh = hm; body.material_override = Humanoid.mat; n.add_child(body)
-		var rr := MeshInstance3D.new(); rr.mesh = rm; rr.material_override = Humanoid.mat; rr.position.y = 2.3; n.add_child(rr)
-		add_child(n); n.global_position = start + Vector3(i * 42.0, i * 7.0, i * 28.0 - 28.0); n.look_at(n.global_position - dirv * 1.0, Vector3.UP); n.rotate_y(0.0)
-		helis.append({"n": n, "r": rr, "v": dirv * 46.0})
-	rotor = AudioStreamPlayer3D.new(); rotor.stream = fx._stream("rotor", true); rotor.unit_size = 60.0; rotor.max_distance = 900.0; rotor.volume_db = 5.0; add_child(rotor); rotor.global_position = start; rotor.play()
+func _remove_loot(id: int) -> void:
+	loot.erase(id)
+	if loot_nodes.has(id): loot_nodes[id].queue_free(); loot_nodes.erase(id)
 
-func _next_phase() -> void:
-	z_phase += 1
-	if z_phase >= PHASES.size(): return
-	var ph: Array = PHASES[z_phase]
-	z_from_c = z_center; z_from_r = z_radius; z_t = ph[0]; z_shrinking = false
-	var tr: float = ph[2]
-	var maxoff: float = max(z_radius - tr, 0.0) * 0.7
-	var a := randf() * TAU; var off := Vector2(cos(a), sin(a)) * randf() * maxoff
-	z_to_c = z_center + off
-	z_to_c.x = clampf(z_to_c.x, -270 + tr * 0.25, 270 - tr * 0.25); z_to_c.y = clampf(z_to_c.y, -170 + tr * 0.25, 170 - tr * 0.25)
-	z_to_r = tr; z_dps = ph[3]
-	if z_phase > 0: hud.message("La zona sicura è stata aggiornata", 3.0)
+# ---------------- raccolta ----------------
+func nearest_loot(pos: Vector3, who) -> int:
+	var best := -1; var bd := 1.7
+	for id in loot:
+		var it: Dictionary = loot[id]
+		if it.t.begins_with("ammo_"): continue
+		var d: float = pos.distance_to(it.p)
+		if absf(pos.y - it.p.y) > 1.2: continue
+		if d < bd: bd = d; best = id
+	return best
 
-func zone_info() -> Dictionary:
-	return {"c": z_center, "r": z_radius, "tc": z_to_c, "tr": z_to_r, "t": z_t, "shrinking": z_shrinking}
+func auto_pick(p) -> void:
+	for id in loot.keys():
+		if not loot.has(id): continue
+		var it: Dictionary = loot[id]
+		if p.global_position.distance_to(it.p) > 1.3 or absf(p.global_position.y - it.p.y) > 1.0: continue
+		var t: String = it.t
+		if t.begins_with("ammo_"):
+			var w := t.substr(5)
+			if p.reserve.get(w, 0) < W.MAX_RESERVE[w]: request_pick(id)
+		elif p.slots[W.DATA[t].slot] == "":
+			request_pick(id)
 
-func in_zone(p: Vector3) -> bool:
-	return Vector2(p.x, p.z).distance_to(z_center) <= z_radius
+var _pending := {}
+func request_pick(id: int) -> void:
+	if _pending.has(id) and Time.get_ticks_msec() - _pending[id] < 1500: return
+	_pending[id] = Time.get_ticks_msec()
+	if multiplayer.is_server(): _host_pick(1, id)
+	else: _rpc_req_pick.rpc_id(1, id)
 
-func zone_danger(p: Vector3) -> bool:
-	var q := Vector2(p.x, p.z)
-	if q.distance_to(z_center) > z_radius - 8.0: return true
-	return (z_shrinking or z_t < 15.0) and q.distance_to(z_to_c) > z_to_r - 6.0
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_req_pick(id: int) -> void:
+	last_req_pick = id
+	if multiplayer.is_server(): _host_pick(multiplayer.get_remote_sender_id(), id)
 
-func zone_goal(p: Vector3) -> Vector3:
-	var c := z_to_c; var r: float = z_to_r * 0.65
-	var a := randf() * TAU; var g := c + Vector2(cos(a), sin(a)) * r * sqrt(randf())
-	return Vector3(g.x, 0, g.y)
+func _host_pick(peer: int, id: int) -> void:
+	if not loot.has(id): return
+	var it: Dictionary = loot[id].duplicate(); it.erase("p")
+	_remove_loot(id)
+	if net.online(): _rpc_loot_remove.rpc(id)
+	if peer == multiplayer.get_unique_id(): player.receive(it)
+	else: _rpc_receive.rpc_id(peer, it)
 
-func patrol_goal_for(b) -> Vector3:
-	var c := z_to_c; var r: float = max(z_to_r, 22.0) * 0.85
-	if randf() < clampf((match_t - 60.0) / 360.0, 0.0, 0.5) and is_instance_valid(player):
-		var pp: Vector3 = player.global_position
-		return pp + Vector3(randf_range(-30, 30), 0, randf_range(-30, 30))
-	var a := randf() * TAU; var g := c + Vector2(cos(a), sin(a)) * r * sqrt(randf())
-	return Vector3(g.x, 0, g.y)
+@rpc("authority", "call_remote", "reliable")
+func _rpc_receive(it: Dictionary) -> void:
+	if player and not player.dead: player.receive(it)
 
-func ray(a: Vector3, b: Vector3, mask: int) -> Dictionary:
+@rpc("authority", "call_remote", "reliable")
+func _rpc_loot_remove(id: int) -> void:
+	_remove_loot(id)
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_loot_add(id: int, it: Dictionary, p: Vector3) -> void:
+	_add_loot(id, it, p)
+
+func request_drop(it: Dictionary, p: Vector3) -> void:
+	if multiplayer.is_server(): _host_drop(it, p)
+	else: _rpc_req_drop.rpc_id(1, it, p)
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_req_drop(it: Dictionary, p: Vector3) -> void:
+	if multiplayer.is_server(): _host_drop(it, p)
+
+func _host_drop(it: Dictionary, p: Vector3) -> void:
+	var gy: float = world.ground_y(p.x, p.z)
+	# Se si è dentro una casa, l'oggetto resta sul pavimento e non sotto il terreno.
+	var hit := ray(p + Vector3(0, 1.0, 0), p + Vector3(0, -3.0, 0), 1)
+	p.y = hit.position.y + 0.03 if not hit.is_empty() else gy + 0.03
+	var id := next_loot; next_loot += 1
+	var clean := {"t": it.t}
+	for k in ["m", "r", "n"]:
+		if it.has(k): clean[k] = it[k]
+	_add_loot(id, clean, p)
+	if net.online(): _rpc_loot_add.rpc(id, clean, p)
+
+# Il bot sceglie l'oggetto più utile vicino a sé.
+func loot_for_bot(b) -> int:
+	var best := -1; var bs := -1e9
+	var taken := {}
+	for o in bots:
+		if o != b and o.loot_goal >= 0: taken[o.loot_goal] = true
+	for id in loot:
+		if taken.has(id): continue
+		var it: Dictionary = loot[id]; var t: String = it.t
+		var d: float = b.global_position.distance_to(it.p)
+		if d > 140.0: continue
+		var v := 0.0
+		if t.begins_with("ammo_"):
+			var w := t.substr(5)
+			if b.slots.long == w or b.slots.pistol == w: v = 40.0 if b.reserve.get(w, 0) < W.BOX[w] else 5.0
+			else: continue
+		elif W.DATA[t].slot == "long": v = 100.0 if b.slots.long == "" else -1.0
+		elif t == "desert_eagle": v = 70.0 if b.slots.pistol == "" else -1.0
+		elif t == "knife": v = 30.0 if b.slots.knife == "" else -1.0
+		if v <= 0.0: continue
+		var score := v - d * 0.8
+		if score > bs: bs = score; best = id
+	return best
+
+func bot_pick(b, id: int) -> void:
+	if not loot.has(id): return
+	var it: Dictionary = loot[id]; var t: String = it.t
+	if t.begins_with("ammo_"):
+		var w := t.substr(5); b.reserve[w] = mini(b.reserve.get(w, 0) + int(it.get("n", 0)), W.MAX_RESERVE[w])
+	else:
+		var slot: String = W.DATA[t].slot
+		if b.slots[slot] != "": return
+		b.give_weapon(t, int(it.get("m", -1)), int(it.get("r", 0)) + (W.BOX[t] if W.BOX.has(t) else 0))
+	_remove_loot(id)
+	if net.online(): _rpc_loot_remove.rpc(id)
+
+# ---------------- porte ----------------
+func nearest_door(pos: Vector3):
+	var best = null; var bd := 1.9
+	for d in world.doors:
+		var dd: float = d.center().distance_to(pos + Vector3(0, 1.0, 0))
+		if dd < bd: bd = dd; best = d
+	return best
+
+func toggle_door(d) -> void:
+	set_door(d.idx, not d.is_open)
+
+func set_door(idx: int, open: bool) -> void:
+	if multiplayer.is_server():
+		_apply_door(idx, open)
+		if net.online(): _rpc_door.rpc(idx, open)
+	else: _rpc_req_door.rpc_id(1, idx, open)
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_req_door(idx: int, open: bool) -> void:
+	if multiplayer.is_server(): set_door(idx, open)
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_door(idx: int, open: bool) -> void:
+	_apply_door(idx, open)
+
+func _apply_door(idx: int, open: bool) -> void:
+	var d = world.doors[idx]
+	if d.is_open == open: return
+	d.set_open(open)
+	fx.play3d("door", d.center(), -6.0, randf_range(0.9, 1.1))
+
+# ---------------- colpi e danni ----------------
+func ray(a: Vector3, b: Vector3, mask: int, exclude := []) -> Dictionary:
 	var q := PhysicsRayQueryParameters3D.create(a, b, mask)
+	q.exclude = exclude
 	return get_world_3d().direct_space_state.intersect_ray(q)
 
-func noise(p: Vector3, r: float) -> void:
-	# Allerta al massimo i 5 nemici più vicini, così uno sparo non richiama tutta la mappa.
+func humans() -> Array: return humans_list
+func enemies() -> Array: return bots
+
+func deal_damage(att: int, target: int, dmg: float, head: bool, from: Vector3) -> void:
+	if not soldiers.has(target): return
+	var t = soldiers[target]
+	if t.dead: return
+	if target < 0:
+		if multiplayer.is_server(): _host_hit_bot(target, dmg, head, from, att)
+		else: _rpc_hit_bot.rpc_id(1, target, dmg, head, from, att)
+	else:
+		if att > 0: return # niente fuoco amico
+		if target == multiplayer.get_unique_id(): player.take_damage(dmg, head, from)
+		else: _rpc_hurt.rpc_id(target, dmg, head, from)
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_hit_bot(target: int, dmg: float, head: bool, from: Vector3, att: int) -> void:
+	if multiplayer.is_server(): _host_hit_bot(target, dmg, head, from, att)
+
+func _host_hit_bot(target: int, dmg: float, head: bool, from: Vector3, att: int) -> void:
+	if not soldiers.has(target): return
+	var b = soldiers[target]
+	last_hit_by[target] = att
+	b.take_damage(dmg, head, from, soldiers.get(att))
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_hurt(dmg: float, head: bool, from: Vector3) -> void:
+	if player: player.take_damage(dmg, head, from)
+
+func send_shot(sid: int, a: Vector3, b: Vector3, w: String) -> void:
+	if sid < 0: _shot_fx(sid, a, b, w)
+	if net.online(): _rpc_shot.rpc(sid, a, b, w)
+
+@rpc("any_peer", "call_remote", "unreliable")
+func _rpc_shot(sid: int, a: Vector3, b: Vector3, w: String) -> void:
+	_shot_fx(sid, a, b, w)
+
+func _shot_fx(sid: int, a: Vector3, b: Vector3, w: String) -> void:
+	if soldiers.has(sid):
+		var s = soldiers[sid]
+		if s.model and s != player:
+			if W.is_melee(w): s.model.melee()
+			else: s.model.recoil()
+	if W.is_melee(w):
+		fx.play3d("swish", a, -4.0); return
+	fx.tracer(a, b); fx.flash(a)
+	var snd: String = W.DATA[w].sfx if sid > 0 else "enemy"
+	if sid < 0 and w == "sudden_death": snd = "sniper"
+	fx.play3d(snd, a, 2.0 if w == "sudden_death" else 0.0, randf_range(0.92, 1.08))
+	if sid < 0 and player: hud.add_ping(a)
+
+func noise(p: Vector3, loud: float, src = null) -> void:
+	if not multiplayer.is_server():
+		_rpc_noise.rpc_id(1, p, loud); return
+	_host_noise(p, loud, src)
+
+@rpc("any_peer", "call_remote", "unreliable")
+func _rpc_noise(p: Vector3, loud: float) -> void:
+	if multiplayer.is_server(): _host_noise(p, loud, null)
+
+func _host_noise(p: Vector3, loud: float, src) -> void:
+	for b in bots:
+		if b == src or b.dead: continue
+		if b.global_position.distance_to(p) < loud * 0.6: b.alert(p + Vector3(randf_range(-8, 8), 0, randf_range(-8, 8)), 10.0)
+
+# ---------------- morti e fine partita ----------------
+func on_bot_dead(b) -> void:
+	var killer: int = last_hit_by.get(b.sid, 0)
+	_bot_dead_fx(b.sid, killer)
+	if net.online(): _rpc_bot_dead.rpc(b.sid, killer)
+	# L'equipaggiamento del caduto resta a terra.
+	var k := 0
+	for slot in ["long", "pistol", "knife"]:
+		var w: String = b.slots[slot]
+		if w == "": continue
+		var off := Vector3(cos(k * 2.1), 0, sin(k * 2.1)) * 0.8
+		_host_drop({"t": w, "m": b.mag.get(w, 0), "r": 0}, b.global_position + off)
+		if b.reserve.get(w, 0) > 0: _host_drop({"t": "ammo_" + w, "n": b.reserve[w]}, b.global_position + off * 1.6)
+		k += 1
+	_check_end()
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_bot_dead(sid: int, killer: int) -> void:
+	if soldiers.has(sid):
+		var b = soldiers[sid]
+		if not b.dead: b.dead = true; b.collision_layer = 0; b.model.die()
+	_bot_dead_fx(sid, killer)
+
+func _bot_dead_fx(_sid: int, killer: int) -> void:
+	if player and killer == player.sid:
+		kills += 1; hud.kill_note()
+	elif killer > 0:
+		hud.message("Il compagno ha eliminato un nemico", 2.0)
+
+func alive_bots() -> int:
 	var n := 0
 	for b in bots:
-		if not b.dead and b.global_position.distance_to(p) < r * 0.6 and b.alert_t < 2.0:
-			b.alert(p, 6.0); n += 1
-			if n >= 5: break
+		if not b.dead: n += 1
+	return n
 
-func request_token(_b) -> bool:
-	if fire_tokens >= max_tokens: return false
-	fire_tokens += 1; return true
+func on_local_dead(p) -> void:
+	if net.online(): _rpc_player_dead.rpc(p.sid)
+	spectate = null
+	for h in humans_list:
+		if h != p and not h.dead: spectate = h
+	if spectate != null: hud.message("Sei a terra. Guardi il tuo compagno.", 3.0)
+	_check_end()
 
-func take_path_budget() -> bool:
-	if path_budget <= 0: return false
-	path_budget -= 1; return true
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_player_dead(sid: int) -> void:
+	if soldiers.has(sid):
+		var p = soldiers[sid]
+		if not p.dead: p.dead = true; p.collision_layer = 0; p.model.die()
+		if p != player: hud.message("Il compagno è caduto!", 2.5)
+	_check_end()
 
-func on_bot_dead(b, by_player: bool) -> void:
-	alive -= 1
-	if by_player:
-		kills += 1; hud.kill_note()
-	# Ogni nemico lascia l'arma che impugnava e i suoi proiettili.
-	var body_p: Vector3 = b.global_position
-	_drop(b.gun, body_p, Vector3(0.75, 0, 0.25))
-	_drop("ammo_" + b.gun, body_p, Vector3(-0.75, 0, -0.25))
-	if randf() < 0.25:
-		_drop("med" if randf() < 0.6 else "armor", body_p, Vector3(0, 0, 0.9))
-	if alive <= 0 and mode == PLAY: _end(true)
+func _check_end() -> void:
+	if not multiplayer.is_server() or mode != PLAY: return
+	var any_alive := false
+	for h in humans_list:
+		if not h.dead: any_alive = true
+	if alive_bots() == 0: _finish(true)
+	elif not any_alive: _finish(false)
 
-func on_player_dead() -> void:
-	if mode == PLAY: _end(false)
+func _finish(win: bool) -> void:
+	if net.online(): _rpc_end.rpc(win)
+	_end(win)
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_end(win: bool) -> void:
+	_end(win)
 
 func _end(win: bool) -> void:
+	if mode != PLAY: return
 	mode = END
-	if rotor: rotor.stop()
-	var place := 1 if win else alive + 1
-	hud.show_end(win, kills, total, place, match_t)
-
-func check_pickups(p: Vector3) -> void:
-	for i in range(loot.size() - 1, -1, -1):
-		var e = loot[i]
-		if e.n.global_position.distance_squared_to(p) < 3.2:
-			player.give(e.type); e.n.queue_free(); loot.remove_at(i)
+	hud.show_end(win, kills, alive_bots(), match_t)
 
 func restart() -> void:
-	get_tree().paused = false
-	Engine.set_meta("autostart", true)
-	get_tree().reload_current_scene()
+	if coop:
+		if multiplayer.is_server() and net.online(): host_start()
+		elif not net.online():
+			start_single()
+	else: start_single()
 
 func to_menu() -> void:
-	get_tree().paused = false
-	get_tree().reload_current_scene()
+	if coop: net.stop(); coop = false
+	_clear_match()
+	paused = false; get_tree().paused = false
+	mode = MENU
+	menu_cam.make_current()
+	hud.show_menu()
 
 func toggle_pause(p: bool) -> void:
 	if mode != PLAY: return
-	get_tree().paused = p
+	paused = p
+	if not net.online(): get_tree().paused = p
 	hud.show_pause(p)
 
-func _notification(what: int) -> void:
-	if what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_APPLICATION_PAUSED:
-		if mode == PLAY and not get_tree().paused: toggle_pause(true)
+# ---------------- sincronizzazione ----------------
+func send_player_state(p) -> void:
+	if net.online(): _rpc_pstate.rpc(p.state_packet())
+
+@rpc("any_peer", "call_remote", "unreliable_ordered")
+func _rpc_pstate(pk: Array) -> void:
+	var sid: int = pk[0]
+	if soldiers.has(sid) and soldiers[sid] != player:
+		soldiers[sid].apply_packet(pk)
+
+@rpc("authority", "call_remote", "unreliable_ordered")
+func _rpc_bots(arr: Array) -> void:
+	for pk in arr:
+		var sid: int = pk[0]
+		if not soldiers.has(sid): continue
+		var b = soldiers[sid]
+		b.net_pos = pk[1]; b.net_yaw = pk[2]; b.net_stance = pk[3]; b.net_weapon = pk[4]; b.net_speed = pk[5]
+
+func _physics_process(dt: float) -> void:
+	if mode == PLAY:
+		match_t += dt
+		if multiplayer.is_server() and net.online():
+			bots_send_t -= dt
+			if bots_send_t <= 0.0:
+				bots_send_t = 0.066
+				var arr := []
+				for b in bots:
+					if not b.dead: arr.append(b.state_packet())
+				_rpc_bots.rpc(arr)
 
 func _process(dt: float) -> void:
-	_quality_guard(dt)
-	if mode == MENU:
+	if mode == MENU or mode == LOBBY:
 		menu_a += dt * 0.05
-		menu_cam.global_position = Vector3(-30.0 + sin(menu_a) * 26.0, 7.0, -18.0)
-		menu_cam.look_at(Vector3(-26.0 + sin(menu_a) * 10.0, 7.0, -110), Vector3.UP)
-		return
-	for e in loot:
-		e.n.rotate_y(dt * 1.1)
-	for h in helis:
-		h.n.global_position += h.v * dt
-		h.r.rotate_y(dt * 26.0)
-	if not helis.is_empty():
-		rotor.global_position = helis[1].n.global_position
-		if helis[1].n.global_position.x < -480.0:
-			for h in helis: h.n.queue_free()
-			helis.clear(); rotor.stop()
-	if mode == PLAY: _update_zone(dt)
-
-func _physics_process(_dt: float) -> void:
-	path_budget = 2
-
-func _update_zone(dt: float) -> void:
-	match_t += dt
-	if z_phase < PHASES.size():
-		z_t -= dt
-		if z_t <= 0.0:
-			if not z_shrinking:
-				z_shrinking = true; z_t = PHASES[z_phase][1]
-				hud.message("La zona si sta restringendo: muoviti!", 3.0)
-			else:
-				z_center = z_to_c; z_radius = z_to_r; _next_phase()
-		elif z_shrinking:
-			var k: float = 1.0 - z_t / float(PHASES[z_phase][1])
-			z_center = z_from_c.lerp(z_to_c, k); z_radius = lerpf(z_from_r, z_to_r, k)
-	zone_mesh.visible = z_radius < 430.0
-	if zone_mesh.visible:
-		zone_mesh.scale = Vector3(z_radius, 120.0, z_radius)
-		zone_mesh.global_position = Vector3(z_center.x, 60.0, z_center.y)
-	zone_tick -= dt
-	if zone_tick <= 0.0:
-		zone_tick = 1.0
-		if not in_zone(player.global_position):
-			player.hurt(z_dps, player.global_position, true)
-			hud.message("Sei sotto il bombardamento: rientra nella zona!", 1.2)
-		for b in bots:
-			if not b.dead and not in_zone(b.global_position): b.take_damage(z_dps, false)
-	# bombardamento visibile nella zona rossa
-	bomb_t -= dt
-	if bomb_t <= 0.0:
-		bomb_t = randf_range(1.8, 4.5)
-		var a := randf() * TAU; var r := z_radius + randf_range(10, 90)
-		var outp := not in_zone(player.global_position)
-		var pos: Vector3
-		if outp:
-			var o: Vector3 = player.global_position
-			pos = o + Vector3(cos(a), 0, sin(a)) * randf_range(16, 45)
-		else:
-			pos = Vector3(z_center.x + cos(a) * r, 0, z_center.y + sin(a) * r)
-		if z_radius < 430.0 or outp:
-			fx.explosion(pos, 12.0)
-			var d: float = pos.distance_to(player.global_position)
-			if d < 70.0: player.shake = max(player.shake, (70.0 - d) / 70.0)
-
-# Se il telefono non regge 60 fps riduce da solo risoluzione e ombre.
-func _quality_guard(dt: float) -> void:
-	fps_t += dt; fps_frames += 1
-	if fps_t < 4.0: return
-	var fps := fps_frames / fps_t; fps_t = 0.0; fps_frames = 0
-	if mode != PLAY or test_mode != "": return
-	if fps < 40.0:
-		low_fps_n += 1
-		if low_fps_n >= 2 and quality > 0:
-			low_fps_n = 0; quality -= 1
-			if quality == 1:
-				get_viewport().scaling_3d_scale = 0.7
-			else:
-				get_viewport().scaling_3d_scale = 0.55; sun.shadow_enabled = false
-	else: low_fps_n = 0
+		var c := Vector3(0, 0, 0)
+		menu_cam.global_position = c + Vector3(cos(menu_a) * 70.0, 32.0, sin(menu_a) * 70.0)
+		menu_cam.look_at(c + Vector3(0, 2, 0))
